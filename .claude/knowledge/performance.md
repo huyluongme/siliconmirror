@@ -247,12 +247,12 @@ block is kept, could not change its target; BR/BLR/RET call
   (3a.4: 47.1), -clock host 2.99 -> 2.86 s.
 - 3b.2 done (2026-11-29): x64.c gained shifts by CL, NEG, MUL, IMUL
   (one and two operands), DIV, IDIV, CDQ/CQO, CMOVcc, BSR, BSWAP (36
-  encodings checked with GNU as, 142 in all). jit_insn.c covers every
+  encodings checked with GNU as, 142 in all; 3b.3 removed MOVZX). jit_insn.c covers every
   integer instruction of Armv8.0 in the two data processing groups but
   CRC32/CRC32C. Choices: bitfield moves are two shifts (left to put bit
   imms at the top, right, SAR for SBFM, to the field's place), BFM adds
   a mask of the same shifts of all ones; extended registers are two
-  shifts too (UXTB as well: `x64_movzx8()` is still unused); SBC is
+  shifts too (UXTB as well); SBC is
   ADC of NOT(Rm), so no carry inversion; CSEL builds Rm's value first
   and CMOVs, as the condition test is the last thing before it; the
   divides branch around #DE (divisor 0 gives 0, signed -1 is NEG);
@@ -281,3 +281,12 @@ block is kept, could not change its target; BR/BLR/RET call
   test_bit_flips closes: immr, imms and lsb = 32 at 32 bits, the top
   bit of the 2 and 1 source opcodes, S of the 2 source group, opcode2
   of the 1 source group, and bit 15 of ADC's op3.
+- 3b.3 done (2026-11-29): measured (bench.sh, release, best of 3,
+  off -> on): loop 2.13 -> 0.62 s (325 M instructions/s, 3.45 times),
+  U-Boot -clock virtual 32.7 -> 27.5 s (1.19 times), -clock host 2.94
+  -> 2.74 s. 3b.2 gained little over 3b.1 (0.68 s, 32.0 s): U-Boot's
+  time is most likely in loads, stores and the calls of the interpreter around
+  them, which is 3c's work. `x64_movzx8()` removed: nothing used it
+  since 3b.2's UXTB became two shifts, and 3c's byte loads need the
+  memory forms (MOVZX/MOVSX r, m8), another encoding; `op2_rr8()` is
+  SETcc's alone, with /0 fixed. Mutation (perf9): 18 of 18 killed.

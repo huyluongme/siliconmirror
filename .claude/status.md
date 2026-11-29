@@ -3,8 +3,8 @@
 Update this file at the end of every task, in the same commit as the
 work (or the next one), so a new session starts from here.
 
-- **Date:** 2026-11-29
-- **master:** 29e1275 (phase 3b.1 and its notes; 3b.2 on top once
+- **Date:** 2026-11-30
+- **master:** 01365bd (phase 3b.2 and its notes; 3b.3 on top once
   committed).
 - **Phase 3.0 done:** the profile before the JIT, in
   `.claude/knowledge/performance.md` ("Phase 3.0"): 92 % of Pi OS's host
@@ -17,25 +17,20 @@ work (or the next one), so a new session starts from here.
   (`docs/boot-logs/raspi3b-raspios.log`, `tests/raspios/`).
   Networking to the host is done: `-net tap`, `-net pcap`, `-net user`
   with TCP and `hostfwd`.
-- **Last task:** performance phase 3b.2: the rest of the integer
-  instructions in native code (`src/cpu/arm64/jit_insn.c`): logical
-  immediate, bitfield moves, EXTR, extended register, ADC/SBC,
-  CCMP/CCMN, the CSEL family, multiplies, divides, shifts by a
-  register, REV, CLZ, CLS, RBIT; only CRC32/CRC32C stay with the
-  interpreter in the two data processing groups. x64.c gained shifts
-  by CL, NEG, MUL, IMUL, DIV, IDIV, CDQ, CMOVcc, BSR, BSWAP.
-  test_arm64_jit.c: 21 covered classes, edge pairs for the new
-  instructions, a bit-flip test. Mutation perf8: 847 mutants, 818
-  killed, 29 equivalent. Not measured yet (3b.3). Details:
-  `.claude/knowledge/performance.md`, "Phase 3b".
+- **Last task:** performance phase 3b.3: measured (bench.sh, release,
+  best of 3, off -> on): loop 2.13 -> 0.62 s (3.45 times), U-Boot
+  -clock virtual 32.7 -> 27.5 s (1.19 times), -clock host 2.94 ->
+  2.74 s. README's -jit line updated; `x64_movzx8()` removed (unused;
+  3c needs the memory forms). Mutation perf9: 18 of 18 killed.
+  Phase 3b is done. Details: `.claude/knowledge/performance.md`,
+  "Phase 3b".
 
 ## Next tasks
 
-1. **Next: performance phase 3b.3**: measure (bench.sh, off -> on:
-   loop, U-Boot -clock virtual and host), the README's -jit line, and
-   whether `x64_movzx8()` (still unused) stays; then 3c (loads and
-   stores), 3d (lazy NZCV), 3e (chaining). Plan:
-   `.claude/knowledge/performance.md`, "Phase 3b".
+1. **Next: performance phase 3c**: loads and stores in native code
+   (agree the design with the owner first, `/effort xhigh` for it);
+   then 3d (lazy NZCV), 3e (chaining). Plan:
+   `.claude/knowledge/performance.md`, "Phase 3".
 2. The console hang: typing while the kernel prints a line (see
    tests/linux/user.txt); find which side (PL011 or the guest) loops.
 3. Display (HVS channels, pixelvalves, HDMI) and USB keyboard/mouse.
