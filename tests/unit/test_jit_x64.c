@@ -21,6 +21,13 @@
 
 #define RUN_BASE 0x10000000u
 
+/* The 32-bit little-endian value at p. */
+static uint32_t load_le32_of(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+	       (uint32_t)p[3] << 24;
+}
+
 static uint8_t buf[64];
 
 static void expect(const X64Emitter *e, const uint8_t *want, size_t n,
@@ -150,6 +157,55 @@ static void test_store(void)
 	/* mov DWORD PTR [rsp], 0x12345678 */
 }
 
+static void test_narrow(void)
+{
+	CASE(x64_load_zx(&e, 8, X64_RAX, X64_RDX, 0), 0x0F, 0xB6, 0x02);
+	/* movzx eax, byte ptr [rdx] */
+	CASE(x64_load_zx(&e, 16, X64_RSI, X64_RDX, 0), 0x0F, 0xB7, 0x32);
+	/* movzx esi, word ptr [rdx] */
+	CASE(x64_load_zx(&e, 8, X64_R9, X64_R13, 0), 0x45, 0x0F, 0xB6, 0x4D, 0x00);
+	/* movzx r9d, byte ptr [r13] */
+	CASE(x64_load_zx(&e, 16, X64_RCX, X64_RBX, 0x10), 0x0F, 0xB7, 0x4B, 0x10);
+	/* movzx ecx, word ptr [rbx + 0x10] */
+	CASE(x64_load_sx(&e, X64_32, 8, X64_RSI, X64_RDX, 0), 0x0F, 0xBE, 0x32);
+	/* movsx esi, byte ptr [rdx] */
+	CASE(x64_load_sx(&e, X64_64, 8, X64_RSI, X64_RDX, 0), 0x48, 0x0F, 0xBE,
+	     0x32);
+	/* movsx rsi, byte ptr [rdx] */
+	CASE(x64_load_sx(&e, X64_32, 16, X64_RAX, X64_RCX, 0), 0x0F, 0xBF, 0x01);
+	/* movsx eax, word ptr [rcx] */
+	CASE(x64_load_sx(&e, X64_64, 16, X64_RDI, X64_R8, 4), 0x49, 0x0F, 0xBF,
+	     0x78, 0x04);
+	/* movsx rdi, word ptr [r8 + 4] */
+	CASE(x64_load_sx(&e, X64_64, 32, X64_RSI, X64_RDX, 0), 0x48, 0x63, 0x32);
+	/* movsxd rsi, dword ptr [rdx] */
+	CASE(x64_load_sx(&e, X64_64, 32, X64_R10, X64_RSP, 8), 0x4C, 0x63, 0x54,
+	     0x24, 0x08);
+	/* movsxd r10, dword ptr [rsp + 8] */
+
+	CASE(x64_store_narrow(&e, 8, X64_RDX, 0, X64_RAX), 0x88, 0x02);
+	/* mov byte ptr [rdx], al */
+	CASE(x64_store_narrow(&e, 8, X64_RDX, 0, X64_RBX), 0x88, 0x1A);
+	/* mov byte ptr [rdx], bl */
+	CASE(x64_store_narrow(&e, 8, X64_RDX, 0, X64_RSP), 0x40, 0x88, 0x22);
+	/* mov byte ptr [rdx], spl */
+	CASE(x64_store_narrow(&e, 8, X64_RDX, 0, X64_RSI), 0x40, 0x88, 0x32);
+	/* mov byte ptr [rdx], sil */
+	CASE(x64_store_narrow(&e, 8, X64_RCX, 0, X64_RDI), 0x40, 0x88, 0x39);
+	/* mov byte ptr [rcx], dil */
+	CASE(x64_store_narrow(&e, 8, X64_R8, 0, X64_RDI), 0x41, 0x88, 0x38);
+	/* mov byte ptr [r8], dil */
+	CASE(x64_store_narrow(&e, 8, X64_RCX, 1, X64_R9), 0x44, 0x88, 0x49, 0x01);
+	/* mov byte ptr [rcx + 1], r9b */
+	CASE(x64_store_narrow(&e, 8, X64_RDX, 0, X64_R8), 0x44, 0x88, 0x02);
+	/* mov byte ptr [rdx], r8b */
+	CASE(x64_store_narrow(&e, 16, X64_RDX, 0, X64_RSI), 0x66, 0x89, 0x32);
+	/* mov word ptr [rdx], si */
+	CASE(x64_store_narrow(&e, 16, X64_R11, 2, X64_R12), 0x66, 0x45, 0x89, 0x63,
+	     0x02);
+	/* mov word ptr [r11 + 2], r12w */
+}
+
 static void test_lea(void)
 {
 	CASE(x64_lea(&e, X64_RDI, X64_RBX, 0x40), 0x48, 0x8D, 0x7B, 0x40);
@@ -251,6 +307,21 @@ static void test_test_rr(void)
 	/* test rcx, rdx */
 	CASE(x64_test_rr(&e, X64_32, X64_R8, X64_R15), 0x45, 0x85, 0xF8);
 	/* test r8d, r15d */
+}
+
+static void test_test_ri(void)
+{
+	CASE(x64_test_ri(&e, X64_32, X64_RAX, 7), 0xA9, 0x07, 0x00, 0x00, 0x00);
+	/* test eax, 7 */
+	CASE(x64_test_ri(&e, X64_64, X64_RAX, -4096), 0x48, 0xA9, 0x00, 0xF0, 0xFF,
+	     0xFF);
+	/* test rax, -4096 */
+	CASE(x64_test_ri(&e, X64_32, X64_RCX, 0xfff), 0xF7, 0xC1, 0xFF, 0x0F, 0x00,
+	     0x00);
+	/* test ecx, 0xfff */
+	CASE(x64_test_ri(&e, X64_64, X64_R9, 15), 0x49, 0xF7, 0xC1, 0x0F, 0x00,
+	     0x00, 0x00);
+	/* test r9, 15 */
 }
 
 static void test_shift_ri(void)
@@ -443,6 +514,64 @@ static void test_jumps(void)
 		0x53, 0x0F, 0x85, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x8C, 0x01, 0x00, 0x00,
 		0x00, 0xC3, 0x41, 0x54);
 	/* push rbx; {disp32} jne 2f; {disp32} jl 1f; ret; 1: push r12; 2: */
+}
+
+static void test_back_jumps(void)
+{
+	CASE(x64_jmp_back(&e, 0), 0xEB, 0xFE); /* back: jmp back */
+	CASE(
+		{
+			x64_ret(&e);
+			x64_jmp_back(&e, 0);
+		},
+		0xC3, 0xEB, 0xFD);
+	/* back: ret; jmp back */
+	CASE(
+		{
+			x64_ret(&e);
+			x64_jcc_back(&e, X64_E, 0);
+		},
+		0xC3, 0x74, 0xFD);
+	/* back: ret; je back */
+	CASE(
+		{
+			x64_push(&e, X64_RBX);
+			x64_ret(&e);
+			x64_jcc_back(&e, X64_GE, 1);
+		},
+		0x53, 0xC3, 0x7D, 0xFD);
+	/* push rbx; back: ret; jge back */
+
+	/*
+	 * At the edge of 8 bits, by hand: -128 from the end of a 2-byte
+	 * jump is the furthest back; one byte more takes 32 bits, from the
+	 * end of the longer jump.
+	 */
+	uint8_t mem[136];
+	X64Emitter e;
+
+	x64_init(&e, mem, RUN_BASE, sizeof mem);
+	e.pos = 126;
+	x64_jmp_back(&e, 0);
+	CHECK_EQ(e.pos, 128);
+	CHECK_EQ(mem[126], 0xEB);
+	CHECK_EQ(mem[127], 0x80);
+	e.pos = 127;
+	x64_jmp_back(&e, 0);
+	CHECK_EQ(e.pos, 132);
+	CHECK_EQ(mem[127], 0xE9);
+	CHECK_EQ(load_le32_of(mem + 128), (uint32_t)-132);
+	e.pos = 126;
+	x64_jcc_back(&e, X64_NE, 0);
+	CHECK_EQ(e.pos, 128);
+	CHECK_EQ(mem[126], 0x75);
+	CHECK_EQ(mem[127], 0x80);
+	e.pos = 127;
+	x64_jcc_back(&e, X64_NE, 0);
+	CHECK_EQ(e.pos, 133);
+	CHECK_EQ(mem[127], 0x0F);
+	CHECK_EQ(mem[128], 0x85);
+	CHECK_EQ(load_le32_of(mem + 129), (uint32_t)-133);
 }
 
 static void test_here(void)
@@ -862,6 +991,75 @@ static void test_run_memory(void)
 	CHECK_EQ(data[20], 0x100 + 1000 - 1);
 }
 
+/* The narrow loads and stores, on bytes with the top bit set. */
+static uint64_t run_load(unsigned kind, const uint8_t *mem)
+{
+	X64Emitter e = start();
+
+	x64_mov_ri(&e, X64_RAX, UINT64_MAX); /* every bit replaced */
+	switch (kind) {
+	case 0:
+		x64_load_zx(&e, 8, X64_RAX, X64_RDI, 1);
+		break;
+	case 1:
+		x64_load_zx(&e, 16, X64_RAX, X64_RDI, 1);
+		break;
+	case 2:
+		x64_load_sx(&e, X64_32, 8, X64_RAX, X64_RDI, 1);
+		break;
+	case 3:
+		x64_load_sx(&e, X64_64, 8, X64_RAX, X64_RDI, 1);
+		break;
+	case 4:
+		x64_load_sx(&e, X64_32, 16, X64_RAX, X64_RDI, 1);
+		break;
+	case 5:
+		x64_load_sx(&e, X64_64, 16, X64_RAX, X64_RDI, 1);
+		break;
+	default:
+		x64_load_sx(&e, X64_64, 32, X64_RAX, X64_RDI, 1);
+		break;
+	}
+	x64_ret(&e);
+	return call(finish(&e), (uintptr_t)mem, 0, 0, 0);
+}
+
+static void test_run_narrow(void)
+{
+	uint8_t mem[8] = {0x7F, 0x80, 0xFF, 0x81, 0x82, 0x7F, 0x7F, 0x7F};
+
+	CHECK_EQ(run_load(0, mem), 0x80);
+	CHECK_EQ(run_load(1, mem), 0xFF80);
+	CHECK_EQ(run_load(2, mem), 0xFFFFFF80);
+	CHECK_EQ(run_load(3, mem), 0xFFFFFFFFFFFFFF80);
+	CHECK_EQ(run_load(4, mem), 0xFFFFFF80);
+	CHECK_EQ(run_load(5, mem), 0xFFFFFFFFFFFFFF80);
+	CHECK_EQ(run_load(6, mem), 0xFFFFFFFF8281FF80);
+	mem[2] = 0x7F; /* positive values stay as they are */
+	CHECK_EQ(run_load(4, mem), 0x7F80);
+	CHECK_EQ(run_load(5, mem), 0x7F80);
+	mem[1] = 0x70;
+	CHECK_EQ(run_load(3, mem), 0x70);
+	mem[4] = 0x72;
+	CHECK_EQ(run_load(6, mem), 0x72817F70);
+
+	/* Stores write only their bytes. */
+	X64Emitter e = start();
+
+	memset(mem, 0x11, sizeof mem);
+	x64_store_narrow(&e, 8, X64_RDI, 1, X64_RSI);
+	x64_store_narrow(&e, 16, X64_RDI, 4, X64_RSI);
+	x64_ret(&e);
+	call(finish(&e), (uintptr_t)mem, 0x123456789ABCDEF0, 0, 0);
+	CHECK_EQ(mem[0], 0x11);
+	CHECK_EQ(mem[1], 0xF0);
+	CHECK_EQ(mem[2], 0x11);
+	CHECK_EQ(mem[3], 0x11);
+	CHECK_EQ(mem[4], 0xF0);
+	CHECK_EQ(mem[5], 0xDE);
+	CHECK_EQ(mem[6], 0x11);
+}
+
 static uint64_t triple(uint64_t x)
 {
 	return 3 * x;
@@ -926,6 +1124,31 @@ static void test_run_jumps(void)
 	CHECK_EQ(call(fn, 7, 7, 0, 0), 2);
 	CHECK_EQ(call(fn, 9, 3, 1, 0), 3);
 	CHECK_EQ(call(fn, 9, 3, 6, 0), 4);
+
+	/*
+	 * Backwards: rax = rdi * rsi by adding, rdi > 0; then rax += rdx
+	 * while rax & 1 is clear, with a loop longer than 128 bytes.
+	 */
+	e = start();
+	x64_mov_ri(&e, X64_RAX, 0);
+	size_t again = e.pos;
+	x64_alu_rr(&e, X64_ADD, X64_64, X64_RAX, X64_RSI);
+	x64_alu_ri(&e, X64_SUB, X64_64, X64_RDI, 1);
+	x64_jcc_back(&e, X64_NE, again);
+	X64Label odd = x64_jmp(&e);
+	size_t far = e.pos;
+	x64_alu_rr(&e, X64_ADD, X64_64, X64_RAX, X64_RDX);
+	for (int i = 0; i < 20; i++)
+		x64_mov_ri(&e, X64_R8, 0x1122334455667788); /* 10 bytes each */
+	x64_bind(&e, odd);
+	x64_test_ri(&e, X64_32, X64_RAX, 1);
+	x64_jcc_back(&e, X64_E, far);
+	x64_ret(&e);
+	size_t end = e.pos;
+	x64_jmp_back(&e, far); /* not run: its encoding only */
+	CHECK_EQ(e.buf[end], 0xE9);
+	CHECK_EQ(call(finish(&e), 3, 5, 0, 0), 15);
+	CHECK_EQ(call(finish(&e), 4, 5, 3, 0), 23);
 }
 
 static void test_run(void)
@@ -940,6 +1163,7 @@ static void test_run(void)
 	RUN_TEST(test_run_bits);
 	RUN_TEST(test_run_arith);
 	RUN_TEST(test_run_memory);
+	RUN_TEST(test_run_narrow);
 	RUN_TEST(test_run_call);
 	RUN_TEST(test_run_jumps);
 	exec_mem_free(&code);
@@ -964,11 +1188,13 @@ int main(void)
 	RUN_TEST(test_mov_ri);
 	RUN_TEST(test_load);
 	RUN_TEST(test_store);
+	RUN_TEST(test_narrow);
 	RUN_TEST(test_lea);
 	RUN_TEST(test_alu_rr);
 	RUN_TEST(test_alu_ri);
 	RUN_TEST(test_alu_mem);
 	RUN_TEST(test_test_rr);
+	RUN_TEST(test_test_ri);
 	RUN_TEST(test_shift_ri);
 	RUN_TEST(test_not);
 	RUN_TEST(test_shift_cl);
@@ -980,6 +1206,7 @@ int main(void)
 	RUN_TEST(test_bt);
 	RUN_TEST(test_call);
 	RUN_TEST(test_jumps);
+	RUN_TEST(test_back_jumps);
 	RUN_TEST(test_here);
 	RUN_TEST(test_full);
 	RUN_TEST(test_far_bind);

@@ -131,6 +131,20 @@ void x64_store(X64Emitter *e, X64Width w, X64Reg base, int32_t disp,
 void x64_store_imm(X64Emitter *e, X64Width w, X64Reg base, int32_t disp,
                    int32_t imm);
 
+/*
+ * Loads and stores of fewer bits than the register: dst = the bits-bit
+ * value at [base + disp] zero-extended (MOVZX, bits 8 or 16, to all 64
+ * bits), or sign-extended to w (MOVSX, bits 8 or 16; MOVSXD, bits 32, at
+ * 64 only), which a 32-bit w then zero-extends to 64; and [base + disp]
+ * = the low bits bits of src (MOV, bits 8 or 16).
+ */
+void x64_load_zx(X64Emitter *e, unsigned bits, X64Reg dst, X64Reg base,
+                 int32_t disp);
+void x64_load_sx(X64Emitter *e, X64Width w, unsigned bits, X64Reg dst,
+                 X64Reg base, int32_t disp);
+void x64_store_narrow(X64Emitter *e, unsigned bits, X64Reg base, int32_t disp,
+                      X64Reg src);
+
 /* LEA dst, [base + disp] (64 bits). */
 void x64_lea(X64Emitter *e, X64Reg dst, X64Reg base, int32_t disp);
 
@@ -143,8 +157,9 @@ void x64_alu_rm(X64Emitter *e, X64Alu op, X64Width w, X64Reg dst, X64Reg base,
 void x64_alu_mi(X64Emitter *e, X64Alu op, X64Width w, X64Reg base, int32_t disp,
                 int32_t imm);
 
-/* TEST a, b. */
+/* TEST a, b; TEST reg, imm (sign extended at 64 bits). */
 void x64_test_rr(X64Emitter *e, X64Width w, X64Reg a, X64Reg b);
+void x64_test_ri(X64Emitter *e, X64Width w, X64Reg reg, int32_t imm);
 
 /*
  * op reg, count: a shift or a rotation by count, which the processor
@@ -225,5 +240,12 @@ void x64_call_r(X64Emitter *e, X64Reg reg);
 X64Label x64_jmp(X64Emitter *e);
 X64Label x64_jcc(X64Emitter *e, X64Cond cond);
 void x64_bind(X64Emitter *e, X64Label label);
+
+/*
+ * A JMP or Jcc back to target, the position (X64Emitter.pos) of code
+ * already emitted: an 8-bit displacement when it fits, else 32 bits.
+ */
+void x64_jmp_back(X64Emitter *e, size_t target);
+void x64_jcc_back(X64Emitter *e, X64Cond cond, size_t target);
 
 #endif

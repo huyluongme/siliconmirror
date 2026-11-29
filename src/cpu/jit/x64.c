@@ -130,6 +130,16 @@ static void op2_rr(X64Emitter *e, X64Width w, uint8_t opcode, unsigned reg,
 	modrm_reg(e, reg, rm);
 }
 
+/* 0F opcode with ModR/M: reg and the memory operand [base + disp]. */
+static void op2_rm(X64Emitter *e, X64Width w, uint8_t opcode, unsigned reg,
+                   unsigned base, int32_t disp)
+{
+	rex(e, w, reg, base);
+	emit8(e, 0x0F);
+	emit8(e, opcode);
+	modrm_mem(e, reg, base, disp);
+}
+
 /*
  * 0F opcode with ModR/M /0, where rm is a byte register: with a REX prefix,
  * even an empty one, 4-7 are SPL, BPL, SIL and DIL (SDM vol. 2, 2.2.1.2,
@@ -199,6 +209,43 @@ void x64_store(X64Emitter *e, X64Width w, X64Reg base, int32_t disp, X64Reg src)
 	op_rm(e, w, 0x89, src, base, disp);
 }
 
+void x64_load_zx(X64Emitter *e, unsigned bits, X64Reg dst, X64Reg base,
+                 int32_t disp)
+{
+	/* 0F B6 /r: MOVZX r32, r/m8; 0F B7 /r: MOVZX r32, r/m16 */
+	op2_rm(e, X64_32, bits == 8 ? 0xB6 : 0xB7, dst, base, disp);
+}
+
+void x64_load_sx(X64Emitter *e, X64Width w, unsigned bits, X64Reg dst,
+                 X64Reg base, int32_t disp)
+{
+	if (bits == 32) {
+		/* REX.W 63 /r: MOVSXD r64, r/m32 */
+		op_rm(e, X64_64, 0x63, dst, base, disp);
+		return;
+	}
+	/* 0F BE /r: MOVSX r, r/m8; 0F BF /r: MOVSX r, r/m16 */
+	op2_rm(e, w, bits == 8 ? 0xBE : 0xBF, dst, base, disp);
+}
+
+void x64_store_narrow(X64Emitter *e, unsigned bits, X64Reg base, int32_t disp,
+                      X64Reg src)
+{
+	if (bits == 16) {
+		/* 66 89 /r: MOV r/m16, r16, the operand-size prefix first */
+		emit8(e, 0x66);
+		op_rm(e, X64_32, 0x89, src, base, disp);
+		return;
+	}
+	/*
+	 * 88 /r: MOV r/m8, r8, where SPL, BPL, SIL and DIL need a REX
+	 * prefix, even an empty one (as for SETcc).
+	 */
+	if (src >= 4 && src < 8 && base < 8)
+		emit8(e, 0x40);
+	op_rm(e, X64_32, 0x88, src, base, disp);
+}
+
 void x64_store_imm(X64Emitter *e, X64Width w, X64Reg base, int32_t disp,
                    int32_t imm)
 {
@@ -260,6 +307,19 @@ void x64_test_rr(X64Emitter *e, X64Width w, X64Reg a, X64Reg b)
 {
 	/* 85 /r: TEST r/m, r */
 	op_rr(e, w, 0x85, b, a);
+}
+
+void x64_test_ri(X64Emitter *e, X64Width w, X64Reg reg, int32_t imm)
+{
+	if (reg == X64_RAX) {
+		/* A9 id: TEST EAX/RAX, imm32, no ModR/M */
+		rex(e, w, 0, 0);
+		emit8(e, 0xA9);
+	} else {
+		/* F7 /0 id: TEST r/m, imm32 */
+		op_rr(e, w, 0xF7, 0, reg);
+	}
+	emit32(e, (uint32_t)imm);
 }
 
 void x64_shift_ri(X64Emitter *e, X64Shift op, X64Width w, X64Reg reg,
@@ -419,4 +479,37 @@ void x64_bind(X64Emitter *e, X64Label label)
 
 	for (int i = 0; i < 4; i++)
 		e->buf[label + i] = (uint8_t)(rel >> (8 * i));
+}
+
+void x64_jmp_back(X64Emitter *e, size_t target)
+{
+	/* From the end of the jump: EB cb, 2 bytes, or E9 cd, 5. */
+	int64_t rel = (int64_t)target - (int64_t)(e->pos + 2);
+
+	if (fits_s8(rel)) {
+		/* EB cb: JMP rel8 */
+		emit8(e, 0xEB);
+		emit8(e, (uint8_t)rel);
+		return;
+	}
+	/* E9 cd: JMP rel32 */
+	emit8(e, 0xE9);
+	emit32(e, (uint32_t)(rel - 3));
+}
+
+void x64_jcc_back(X64Emitter *e, X64Cond cond, size_t target)
+{
+	/* From the end of the jump: 70+cc cb, 2 bytes, or 0F 80+cc cd, 6. */
+	int64_t rel = (int64_t)target - (int64_t)(e->pos + 2);
+
+	if (fits_s8(rel)) {
+		/* 70+cc cb: Jcc rel8 */
+		emit8(e, (uint8_t)(0x70 | cond));
+		emit8(e, (uint8_t)rel);
+		return;
+	}
+	/* 0F 80+cc cd: Jcc rel32 */
+	emit8(e, 0x0F);
+	emit8(e, (uint8_t)(0x80 | cond));
+	emit32(e, (uint32_t)(rel - 4));
 }
