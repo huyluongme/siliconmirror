@@ -61,7 +61,12 @@ another host. JIT (perf5): the constants of a hash that only spreads
 entries over buckets; masks on an address the caller has aligned; a
 "fits" check (`<=` to `<`) whose other side is the exact, slower path; a
 test and jump after the last call that lands where the code falls
-through. A board's leaks in its failure paths: `main()` still holds
+through. JIT translation (perf7): a field read one bit wider where the
+bit is fixed in the class (bit 24 of ADR, bit 21 of shifted register),
+or where `sign_extend64()` masks it off; a shortcut whose general path
+gives the same result (MOV through ORR with XZR, no ADD of 0); a mask
+loop to 16 (bit 16 is never selected); the packing of a key whose
+fields only need to stay apart. A board's leaks in its failure paths: `main()` still holds
 the pointer in `BoardOptions`, so LeakSanitizer sees it reachable.
 What only root can reach (a real TAP device's flags, a read-only open)
 is checked by hand, not in CI.
@@ -90,7 +95,11 @@ which file fails shows which path ran. JIT (perf6): a loop over a page
 cache that stops after entry 0 passes when the test's code is in the
 page of entry 0 (put it elsewhere); a bitmap's `bit / 63` is caught
 only at bit 63; a bitmap one word short only by a region whose last
-byte is alone in its page. Mutation testing does not prove a model right: a
+byte is alone in its page. JIT translation (perf7): random encodings
+almost never make several fixed fields valid at once (BR's fields under
+another op0, opc with bit 24): list such encodings by hand; a register
+that the ABI does not keep (RDI after a call) may still hold the right
+value, so deleting its set-up passes until other code clobbers it. Mutation testing does not prove a model right: a
 misread datasheet passes it. Real software (U-Boot, Linux) is the
 strongest check.
 

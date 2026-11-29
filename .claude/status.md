@@ -4,7 +4,7 @@ Update this file at the end of every task, in the same commit as the
 work (or the next one), so a new session starts from here.
 
 - **Date:** 2026-11-28
-- **master:** b8ef0ae (phase 3a.3 and its notes; 3a.4 on top once
+- **master:** 3990140 (phase 3a.4 and its notes; 3b.1 on top once
   committed).
 - **Phase 3.0 done:** the profile before the JIT, in
   `.claude/knowledge/performance.md` ("Phase 3.0"): 92 % of Pi OS's host
@@ -17,25 +17,27 @@ work (or the next one), so a new session starts from here.
   (`docs/boot-logs/raspi3b-raspios.log`, `tests/raspios/`).
   Networking to the host is done: `-net tap`, `-net pcap`, `-net user`
   with TCP and `hostfwd`.
-- **Last task:** performance phase 3a.4: both modes in the tests.
-  Each bare-metal program runs again as `<name>-jit` with `-jit on`
-  (`add_guest_test()`), each U-Boot, Linux and Pi OS session has a
-  `-jit` twin, and `scripts/boot-log.sh` boots each chain in both modes
-  at once and fails unless the logs are byte-identical: they are, Pi OS
-  included (its first run with the JIT). `scripts/bench.sh` measures
-  both modes (loop 2.27 -> 2.48 s, U-Boot 37.6 -> 47.1 s with `-jit
-  on`: 3b and 3e bring the speed). The single-instruction unit tests
-  stay interpreter-only (owner's choice); 3b adds a differential test
-  of each translated instruction. No C changed: two hand-made JIT
-  faults instead of a mutation run (`performance.md`, "3a.4").
+- **Last task:** performance phase 3b.1: integer instructions and
+  branches in native code (`src/cpu/arm64/jit_insn.c`): ADR/ADRP,
+  ADD/SUB (immediate, shifted register) with and without flags,
+  MOVN/MOVZ/MOVK, logical (shifted register), B, BL, B.cond, CBZ/CBNZ,
+  TBZ/TBNZ, BR, BLR, RET; the rest stays calls of the interpreter. The
+  cache key gains PSTATE.SP (`ARM64_JIT_FLAGS()`). A differential test
+  in test_arm64_jit.c runs random encodings of 18 classes from random
+  states at every EL against the interpreter and checks which got code
+  of their own. Measured (bench.sh, off -> on): loop 2.30 -> 0.68 s
+  (296 M instructions/s), U-Boot -clock virtual 38.6 -> 32.0 s. Plan
+  and details: `.claude/knowledge/performance.md`, "Phase 3b".
 
 ## Next tasks
 
-1. **Next: performance phase 3b**: integer ALU and branches in native
-   code, with a differential test in test_arm64_jit.c of each
-   translated instruction against the interpreter on many states. The
-   design agreed with the owner is in `.claude/knowledge/performance.md`
-   ("Phase 3a", "Phase 3"); `/effort xhigh` for the design of 3b.
+1. **Next: performance phase 3b.2**: the rest of the integer
+   instructions in jit_insn.c (logical immediate, bitfield, EXTR,
+   extended register, ADC/SBC, CCMP/CCMN, CSEL family, multiplies,
+   divides, variable shifts, REV, CLZ, CLS, RBIT; CRC32 stays), each
+   class moved to `covered` in test_arm64_jit.c's table; then 3b.3
+   (measure, docs), 3c (loads and stores), 3d (lazy NZCV), 3e
+   (chaining). Plan: `.claude/knowledge/performance.md`, "Phase 3b".
 2. The console hang: typing while the kernel prints a line (see
    tests/linux/user.txt); find which side (PL011 or the guest) loops.
 3. Display (HVS channels, pixelvalves, HDMI) and USB keyboard/mouse.

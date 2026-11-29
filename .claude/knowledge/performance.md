@@ -180,3 +180,68 @@ and for other hosts.
   Measured (bench.sh, release, best of 3, off -> on): loop 2.27 ->
   2.48 s, U-Boot -clock virtual 37.6 -> 47.1 s, -clock host 3.03 ->
   3.10 s.
+
+## Phase 3b: the plan agreed with the owner (2026-11-28)
+
+Integer data processing and branches get x86-64 code of their own in
+`src/cpu/arm64/jit_insn.c`; the rest stays calls of the interpreter.
+Three steps, each a task with its mutation run and boot log:
+
+- 3b.1: the framework, the x86 instructions it needs, the differential
+  test; ADR/ADRP, ADD/SUB (immediate, shifted register) with and
+  without flags, MOVN/MOVZ/MOVK, logical (shifted register), and all
+  the branches (B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, BR, BLR, RET).
+- 3b.2: the rest of the integer instructions: logical (immediate),
+  bitfield, EXTR, extended register, ADC/SBC, CCMP/CCMN, CSEL and its
+  family, multiplies, divides, variable shifts, REV, CLZ, CLS, RBIT.
+  CRC32 stays with the interpreter (x86's CRC32 is CRC-32C only).
+- 3b.3: measure, docs.
+
+Choices: the guest's registers stay in `Arm64Cpu` (load, operate,
+store); NZCV is computed after each instruction that sets it (lazy
+NZCV is 3d): SETcc of SF, ZF, CF (inverted after a subtraction) and OF,
+shifted into bits 31:28. A condition is a 16-bit mask from the
+interpreter's `nzcv_holds()`, tested with BT on NZCV >> 28. The PC and
+`executed` are stored only before a call of the interpreter and at the
+block's end. The cache key gains PSTATE.SP (`ARM64_JIT_FLAGS()`), so
+SP is a fixed displacement. A PC-relative branch has code of its own
+only when `arm64_branch_addr_fixed()`: TBI, which can change while a
+block is kept, could not change its target; BR/BLR/RET call
+`arm64_branch_addr()`.
+
+- 3b.1 done (2026-11-28): x64.c gained shifts and rotations by an
+  immediate, NOT, SETcc (with REX for SPL-DIL), MOVZX r32, r8, BT (27
+  encodings checked with GNU as, 106 in all). The block catches up the
+  PC and the count before each call of the interpreter and at its end.
+  JitBlock.native
+  counts the instructions with code of their own. test_arm64_jit.c:
+  160 random encodings of each of 18 classes, 6 states at each EL with
+  PSTATE.SP alternating and random TBI (edge values half the time),
+  checking that `native` is exactly what the interpreter executes at
+  EL1 in the 12 classes that jit_insn.c covers (some all UNDEFINED) and
+  0 in the 6 it leaves; BR/BLR/RET with each field wrong, and their
+  fields under op0 x11 and the exception generating instructions (random
+  bits almost never make those fields valid: a mutant of `case 3` lived
+  until then); branches at 0x1000 to targets below 0, the
+  interpreter's at EL2/EL3 and native at EL0/EL1; the flags for every
+  pair of 16 edge values; B.cond for every condition and NZCV; 300
+  random blocks mixing code of its own with a literal load, a load of
+  the probe's time and UDF. Two lessons of the
+  test: flush the cache for each encoding (the blocks of 1024 fill it),
+  and keep VBAR_EL1/EL2 off page 0, whose fetch page cache entry is
+  CODE's (64 entries). Hand-made faults before the mutation run:
+  carry not inverted after SUB (7595 failures), no TBI check on B (530),
+  PC not stored before a call (1715), count not added (the loop never
+  ends; alarm(60)). Mutation (perf7): 663 of 688 killed, 25 equivalent
+  (fields one bit wider where the bit is fixed or masked off, shortcuts
+  whose general path is the same, array sizes, the key's packing). It
+  found three gaps (BR with opc bit 24 and the other fields valid;
+  `movzx edi, sil`; RDI not set before calling `arm64_branch_addr()`,
+  which passed because `block_step()` happens to leave the core in RDI:
+  `set_nzcv` now uses RDI, so a flag-setting instruction before a BR
+  clobbers it, and test_blocks ends blocks with BR/BLR to CODE tagged
+  0xff with TBI on) and a MOVZX after SETcc that the shifts make
+  useless (removed; `x64_movzx8()` stays for 3b.2's UXTB).
+  Measured (bench.sh, release, best of 3, off -> on): loop 2.30 ->
+  0.68 s (296 M instructions/s), U-Boot -clock virtual 38.6 -> 32.0 s
+  (3a.4: 47.1), -clock host 2.99 -> 2.86 s.
