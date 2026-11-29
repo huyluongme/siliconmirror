@@ -4,8 +4,7 @@ Update this file at the end of every task, in the same commit as the
 work (or the next one), so a new session starts from here.
 
 - **Date:** 2026-11-30
-- **master:** 01365bd (phase 3b.2 and its notes; 3b.3 on top once
-  committed).
+- **master:** 23d35ca (phase 3b.3; 3c on top once committed).
 - **Phase 3.0 done:** the profile before the JIT, in
   `.claude/knowledge/performance.md` ("Phase 3.0"): 92 % of Pi OS's host
   time is the interpreter; the guest code is flat integer, load/store
@@ -17,19 +16,18 @@ work (or the next one), so a new session starts from here.
   (`docs/boot-logs/raspi3b-raspios.log`, `tests/raspios/`).
   Networking to the host is done: `-net tap`, `-net pcap`, `-net user`
   with TCP and `hostfwd`.
-- **Last task:** performance phase 3b.3: measured (bench.sh, release,
-  best of 3, off -> on): loop 2.13 -> 0.62 s (3.45 times), U-Boot
-  -clock virtual 32.7 -> 27.5 s (1.19 times), -clock host 2.94 ->
-  2.74 s. README's -jit line updated; `x64_movzx8()` removed (unused;
-  3c needs the memory forms). Mutation perf9: 18 of 18 killed.
-  Phase 3b is done. Details: `.claude/knowledge/performance.md`,
-  "Phase 3b".
+- **Last task:** performance phase 3c: loads and stores of the
+  general-purpose registers in native code (fast path on the page
+  cache, slow path calling the interpreter). Measured (release, off ->
+  on): U-Boot -clock virtual 36.7 -> 18.5 s, sessions U-Boot 191 ->
+  109 s, Linux 124 -> 53 s; page cache hits 98.1 %. Mutation perf10:
+  628 mutants, 597 killed, 31 equivalent. Details:
+  `.claude/knowledge/performance.md`, "Phase 3c".
 
 ## Next tasks
 
-1. **Next: performance phase 3c**: loads and stores in native code
-   (agree the design with the owner first, `/effort xhigh` for it);
-   then 3d (lazy NZCV), 3e (chaining). Plan:
+1. **Next: performance phase 3d** (lazy NZCV), then 3e (chaining):
+   agree the design with the owner first, `/effort xhigh` for it. Plan:
    `.claude/knowledge/performance.md`, "Phase 3".
 2. The console hang: typing while the kernel prints a line (see
    tests/linux/user.txt); find which side (PL011 or the guest) loops.

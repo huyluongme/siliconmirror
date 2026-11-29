@@ -290,3 +290,76 @@ block is kept, could not change its target; BR/BLR/RET call
   since 3b.2's UXTB became two shifts, and 3c's byte loads need the
   memory forms (MOVZX/MOVSX r, m8), another encoding; `op2_rr8()` is
   SETcc's alone, with /0 fixed. Mutation (perf9): 18 of 18 killed.
+
+## Phase 3c: the plan agreed with the owner (2026-11-30)
+
+Loads and stores of the general-purpose registers get code of their
+own, as one task (the owner's choice: not split into steps).
+
+- Fast path, in the block: compute the address; it goes on only when
+  the address is aligned to the access's size (to each register's for a
+  pair, both in one page), SP is a multiple of 16 when it is the base,
+  the core's page cache (`c->pages`, the interpreter's own) holds the
+  page for this kind of access and the EL (VA of the page, EL, host not
+  NULL), and, for a store, `arm64_exclusive_pes` is 0. Then the host
+  memory is read or written, the register written, the base written
+  back. This is exactly the hit path of `single_access()` for an
+  aligned access, so SCTLR_ELx.A and SA need not be read: an unaligned
+  access always takes the slow path. Nothing reads virtual time there.
+- Slow path, out of line after the block's return: no guest state has
+  changed yet; a helper stores the PC, counts the pending instructions
+  and calls `block_step()` with the word, so the interpreter executes
+  the whole instruction (MMIO, faults and exceptions, unaligned or
+  page-crossing accesses, watched code pages, a page cache miss, which
+  fills the cache for next time), and takes back the count on going on
+  (the block counts the instruction itself later). A 0 from it ends the
+  block, as today. Backward JMP/Jcc return to the code after it.
+- Covered: LDR/STR of every size and the signed loads, with unsigned
+  offset, unscaled, pre- and post-index, unprivileged (LDTR/STTR: EL0's
+  entries at EL1) and register offset; LDR (literal) and LDRSW
+  (literal); PRFM (a count only); LDP, STP, LDPSW, LDNP, STNP. The
+  CONSTRAINED UNPREDICTABLE choices of load_store.c, at translation.
+- Left to the interpreter: SIMD&FP loads and stores (the FP enable bits
+  of CPACR_EL1 and CPTR_ELx can change while a block is kept; SIMD/FP
+  is under 2 % of instructions), the exclusive and ordered class (LDXR,
+  STXR, LDAR, STLR), the structure loads and stores (LD1-LD4).
+- x64.c gains MOVZX/MOVSX r, m8/m16, MOVSXD r64, m32, MOV m8, r8 and
+  MOV m16, r16, backward JMP/Jcc, checked with GNU as.
+- Tests: test_arm64_jit.c compares both modes on random loads and
+  stores: aligned and unaligned addresses, ends of pages, SP misaligned
+  with SA on and off, SCTLR.A on and off, MMIO (the probe), faults and
+  missing memory, LDTR with EL0 permissions, a monitor in the Exclusive
+  state, a store to the block's own code page; each run twice (cache
+  miss, then hit), and the data RAM compared. The bare-metal and
+  session twins, and byte-identical boot logs in both modes.
+- Then measure (bench.sh, and the U-Boot then Linux session; the hit
+  rate of the 64-entry page cache) and decide on SIMD&FP, LDAR/STLR or
+  a larger page cache. The fast path inline and the slow path calling
+  the interpreter is the common technique of dynamic translators
+  (general knowledge; no other project's source read).
+- 3c done (2026-11-30), as planned, in one task. Measured (release,
+  best of 3, off -> on): loop 2.32 -> 0.64 s (no loads in it: 3b's
+  number), U-Boot -clock virtual 36.7 -> 18.5 s (1.98 times; 3b.3 had
+  27.5 s on), -clock host 2.97 -> 2.66 s. Sessions (ctest, one at a
+  time): U-Boot 191 -> 109 s, Linux 124 -> 53 s (2.3 times). The page
+  cache (64 entries) in the Linux session with -jit on, by a throwaway
+  counter: 1.42 G loads and stores through native code, 26.9 M slow
+  paths (1.9 %, misses, MMIO and faults together): a larger cache would
+  gain little. Next by the profile: 3d (lazy NZCV), 3e (chaining);
+  SIMD&FP and LDAR/STLR only if a profile shows them.
+  Tests: test_loads_stores (16 classes, 2 new uncovered: SIMD&FP
+  literal, bit 24 set after the literals), test_fast_path (41 cases,
+  each with its exact count of slow paths), test_watched_store,
+  test_ldst_blocks. DATA gets other bytes before the second run of a
+  state (ldst_refill()), else a store run again writes what is already
+  there and a store deleted goes unseen: the mutation run found that.
+  Mutation (perf10): 628 mutants, 597 killed, 31 equivalent (fields one
+  bit wider where the bit is fixed, as bit 25 of the group or bit 24 of
+  a literal; masks of extend_x() and sign_extend64() dropping the bit
+  added; size checks no access size hits (3, test with 0); the pair
+  check's 0xffe, as the address is aligned; MOVSXD always 64 bits, so
+  the regsize of a 32-bit signed load is unused; Arm64Page.va at
+  offset 0; regsize 31 or 33, only compared with 64; a break after the
+  switch's last case; one stub too many, after the ret; return 2 for
+  1; the TEST EAX after the call of block_slow(), kept though gcc's
+  code leaves ZF right without it, as the ABI promises no flags).
