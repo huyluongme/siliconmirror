@@ -77,6 +77,7 @@ typedef struct JitCache {
 	uint64_t translations; /* blocks added */
 	uint64_t flushes;
 	uint64_t dropped; /* blocks dropped by writes to their pages */
+	uint64_t slow;    /* slow paths taken: the interpreter's accesses */
 } JitCache;
 
 /*

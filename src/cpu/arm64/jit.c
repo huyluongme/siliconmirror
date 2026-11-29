@@ -12,9 +12,12 @@
  * of the group "Branches, Exception Generating and System instructions"
  * of C4.1: they may change the PC, PSTATE, the translation regime or the
  * interrupt masks. An instruction that jit_insn.c translates has code of
- * its own (phase 3b: integer data processing and branches); each other
- * one is a call of block_step(), the interpreter's step without its
- * fetch, with the word that the block read from RAM.
+ * its own (phase 3b: integer data processing and branches; 3c: loads and
+ * stores of the general-purpose registers); each other one is a call of
+ * block_step(), the interpreter's step without its fetch, with the word
+ * that the block read from RAM. The code of a load or a store may jump
+ * to its slow path, after the block's return, which calls block_step()
+ * through block_slow() and comes back (Arm64JitSlow).
  *
  * The code of the block may take as fixed what the cache keeps it for
  * (ARM64_JIT_FLAGS()): the Exception level and PSTATE.SP, so which
@@ -71,15 +74,7 @@
 #include "cpu/jit/x64.h"
 #include "util/byteorder.h"
 
-/*
- * The most instructions in a block. A block runs only when the turn has
- * room for all of it, and a turn is at most MACHINE_SLICE_NS (1000
- * instructions), less when an event is near; longer blocks would leave
- * more of each turn to the interpreter. Guest code branches every few
- * instructions (Phase 3.0 of the performance notes: 20 % branches), so
- * few blocks reach it. A choice of this model.
- */
-#define BLOCK_MAX 64
+#define BLOCK_MAX ARM64_JIT_BLOCK_MAX
 
 /* Whether a block ends after insn. */
 static bool ends_block(uint32_t insn)
@@ -105,6 +100,24 @@ static int block_step(Arm64Cpu *c, uint32_t insn)
 	       c->cpu.machine->stop == MACHINE_STOP_NONE;
 }
 
+/*
+ * The slow path of an instruction with code of its own, at pc (see
+ * Arm64JitSlow): the block has not stored the PC and has not counted its
+ * pending instructions before insn. Both are done here, before the
+ * interpreter executes insn; when the block goes on, the count is taken
+ * back, since the block counts those instructions and insn later.
+ */
+static int block_slow(Arm64Cpu *c, uint32_t insn, uint64_t pc, uint64_t pending)
+{
+	c->config.jit->slow++;
+	c->pc = pc;
+	c->cpu.executed += pending;
+	if (!block_step(c, insn))
+		return 0;
+	c->cpu.executed -= pending + 1;
+	return 1;
+}
+
 /* What the code of a block for c depends on besides its addresses. */
 static uint32_t block_flags(const Arm64Cpu *c)
 {
@@ -128,6 +141,25 @@ static void sync(X64Emitter *e, uint64_t pc, bool *pc_behind, unsigned *pending)
 		           (int32_t)*pending);
 		*pending = 0;
 	}
+}
+
+/*
+ * The call of block_slow() for the slow path s, after the block's return:
+ * back to the epilogue at exit when it gives 0, else to the code after
+ * the instruction's.
+ */
+static void emit_slow(X64Emitter *e, const Arm64JitSlow *s, size_t exit)
+{
+	for (unsigned k = 0; k < s->jumps; k++)
+		x64_bind(e, s->from[k]);
+	x64_mov_rr(e, X64_64, X64_RDI, X64_RBX);
+	x64_mov_ri(e, X64_RSI, s->insn);
+	x64_mov_ri(e, X64_RDX, s->pc);
+	x64_mov_ri(e, X64_RCX, s->pending);
+	x64_call(e, (uintptr_t)block_slow);
+	x64_test_rr(e, X64_32, X64_RAX, X64_RAX);
+	x64_jcc_back(e, X64_E, exit);
+	x64_jmp_back(e, s->back);
 }
 
 /*
@@ -161,6 +193,7 @@ static unsigned emit_block(X64Emitter *e, const Arm64Cpu *c,
 	x64_mov_rr(e, X64_64, X64_RBX, X64_RDI);
 	x64_mov_ri(e, X64_R12, (uintptr_t)block_step);
 	for (unsigned i = 0; i < count; i++, j.pc += 4) {
+		j.pending = pending;
 		if (arm64_jit_insn(&j, insns[i])) {
 			native++;
 			pending++;
@@ -177,12 +210,16 @@ static unsigned emit_block(X64Emitter *e, const Arm64Cpu *c,
 		}
 	}
 	sync(e, j.pc, &pc_behind, &pending);
+	size_t exit = e->pos;
+
 	for (unsigned i = 0; i < num_exits; i++)
 		x64_bind(e, exits[i]);
 	x64_pop(e, X64_R13);
 	x64_pop(e, X64_R12);
 	x64_pop(e, X64_RBX);
 	x64_ret(e);
+	for (unsigned i = 0; i < j.num_slow; i++)
+		emit_slow(e, &j.slow[i], exit);
 	return native;
 }
 

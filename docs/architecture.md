@@ -268,7 +268,8 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
   PSTATE.SP), so the code may take the stack pointer as fixed.
 - `jit_insn.c` gives an instruction x86-64 code of its own when it
   covers it (phase 3b: the integer data processing instructions but
-  CRC32, and the branches, so far),
+  CRC32, and the branches; phase 3c: the loads and stores of the
+  general-purpose registers, so far),
   decoded as the interpreter decodes it; every other instruction, and
   every UNDEFINED encoding, is a call of the interpreter's step without
   its fetch (`arm64_step_insn()`). The guest's registers stay in
@@ -280,6 +281,17 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
   before each call of the interpreter and at its end. A branch to an
   address of its own has code of its own only when TBI could not change
   its target; a branch to a register calls `arm64_branch_addr()`.
+- A load or a store has a fast path in the block and a slow path out of
+  line. The fast path reads or writes host memory when the interpreter's
+  own page cache (`Arm64Cpu.pages`) holds the page for this kind of
+  access and Exception level, the address is aligned (a pair in one
+  page, SP aligned to 16 when it is the base) and, for a store, no
+  exclusive monitor is in the Exclusive Access state: what
+  `single_access()` does on a hit. Else, before anything has changed,
+  the slow path calls the interpreter for the whole instruction, with
+  the PC stored and the instructions before it counted: MMIO, faults,
+  unaligned accesses, watched code pages, and misses, which fill the
+  page cache. `JitCache.slow` counts the slow paths taken.
 - Virtual time stays exact: a block runs only when the turn has room for
   all of it (else the interpreter steps), each instruction counts in
   `Cpu.executed` as it ends, interrupts are looked for before each

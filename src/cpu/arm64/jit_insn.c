@@ -3,9 +3,10 @@
 
 /*
  * Code of their own for single A64 instructions, in the blocks of jit.c
- * (performance phase 3b). Each function here is the interpreter's
- * function of the same name written in x86-64: dp_imm.c, dp_reg.c and
- * branch_sys.c hold the specification, with their references to C6.2.
+ * (performance phases 3b and 3c). Each function here is the interpreter's
+ * function of the same name written in x86-64: dp_imm.c, dp_reg.c,
+ * branch_sys.c and load_store.c hold the specification, with their
+ * references to C6.2.
  * The decode follows theirs, field for field; an encoding that they
  * would not execute (UNDEFINED) or that this file does not cover is left
  * to the interpreter, which the block then calls.
@@ -13,7 +14,13 @@
  * Covered: all the integer instructions of Armv8.0 in Data Processing --
  * Immediate and Data Processing -- Register, but CRC32 and CRC32C, which
  * stay with the interpreter (x86's CRC32 instruction is CRC-32C only);
- * and the branches: B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ, BR, BLR and RET.
+ * and the branches: B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ, BR, BLR and RET;
+ * the loads and stores of the general-purpose registers: the load/store
+ * register classes (all the addressing modes, the unprivileged forms,
+ * the prefetches), the literal loads and the pairs. The SIMD&FP forms
+ * stay with the interpreter (whether FP is enabled depends on CPACR_EL1
+ * and CPTR_ELx, which can change while a block is kept), and so do the
+ * exclusive and ordered class and the structure loads and stores.
  *
  * Flags. x86-64's ADD, SUB and AND set SF, ZF, CF and OF from the result
  * as AddWithCarry() (J1.4.3.218) and the logical instructions set N, Z, C
@@ -907,6 +914,356 @@ static bool branch_sys(Arm64Jit *j, uint32_t insn)
 	return bit32(insn, 25) && branch_register(j, insn); /* 110 */
 }
 
+/*
+ * Loads and stores. The code checks, before it changes anything, that the
+ * interpreter would make the access through its page cache: in
+ * single_access() (mem.c), an aligned access to a page that the cache
+ * holds for this kind of access and this Exception level reads or writes
+ * the host memory and does nothing else, but tell the exclusive monitors
+ * of a write, which they need only while one is in the Exclusive Access
+ * state. So the code goes on when the address is aligned to the size of
+ * each register's access, when the base is SP SP is aligned to 16 (then
+ * CheckSPAlignment() passes whatever SCTLR_ELx.SA is), a pair is in one
+ * page, no monitor is in the Exclusive Access state for a store, and the
+ * page cache holds the page; else it jumps to its slow path, where the
+ * interpreter executes the instruction: an unaligned access, Device
+ * memory, a fault, MMIO, a page that the cache does not hold yet (which
+ * the interpreter's access then fills in), a page with code of the JIT
+ * (which the write page cache never holds). An alignment check that
+ * SCTLR_ELx.A asks for never needs the code: only an unaligned access
+ * fails it.
+ */
+
+/* The page cache entries are 1 << PAGE_SHIFT bytes, indexed by VA[17:12]. */
+#define PAGE_SHIFT 5
+_Static_assert(sizeof(Arm64Page) == 1u << PAGE_SHIFT,
+               "an Arm64Page is 32 bytes");
+
+/* A jump to the slow path of the instruction being translated. */
+static void slow_jump(Arm64Jit *j, X64Cond cond)
+{
+	Arm64JitSlow *s = &j->slow[j->num_slow];
+
+	s->from[s->jumps++] = x64_jcc(j->e, cond);
+}
+
+/* The end of the code of insn, which has a slow path. */
+static void slow_end(Arm64Jit *j, uint32_t insn)
+{
+	Arm64JitSlow *s = &j->slow[j->num_slow++];
+
+	s->back = j->e->pos;
+	s->insn = insn;
+	s->pc = j->pc;
+	s->pending = j->pending;
+}
+
+/* One access of the code: a register, or a pair of registers. */
+typedef struct MemAccess {
+	unsigned size; /* bytes of each register */
+	bool store;
+	bool signed_load;
+	X64Width regsize; /* what a load writes */
+	unsigned el;      /* whose permissions it checks */
+	bool pair;
+} MemAccess;
+
+/* RAX = Xn or SP; to the slow path when SP is not aligned to 16. */
+static void base_address(Arm64Jit *j, unsigned n)
+{
+	load_xsp(j, X64_64, X64_RAX, n);
+	if (n == 31) {
+		x64_test_ri(j->e, X64_32, X64_RAX, 15);
+		slow_jump(j, X64_NE);
+	}
+}
+
+/*
+ * The checks of the access a at the address in RAX, which RAX keeps; RDX
+ * = its host memory.
+ */
+static void host_address(Arm64Jit *j, const MemAccess *a)
+{
+	X64Emitter *e = j->e;
+	unsigned kind = a->store ? ARM64_PAGE_WRITE : ARM64_PAGE_READ;
+	int32_t pages =
+		OFF(pages) + (int32_t)(kind * ARM64_PAGE_ENTRIES * sizeof(Arm64Page));
+
+	if (a->size > 1) {
+		x64_test_ri(e, X64_32, X64_RAX, (int32_t)a->size - 1);
+		slow_jump(j, X64_NE);
+	}
+	if (a->pair) { /* the second register's access starts a page */
+		x64_lea(e, X64_RCX, X64_RAX, (int32_t)a->size);
+		x64_test_ri(e, X64_32, X64_RCX, 0xfff);
+		slow_jump(j, X64_E);
+	}
+	if (a->store) {
+		x64_mov_ri(e, X64_RCX, (uintptr_t)&arm64_exclusive_pes);
+		x64_alu_mi(e, X64_CMP, X64_32, X64_RCX, 0, 0);
+		slow_jump(j, X64_NE);
+	}
+	/* RCX = the entry of the page, arm64_page_find(). */
+	x64_mov_rr(e, X64_64, X64_RCX, X64_RAX);
+	x64_shift_ri(e, X64_SHR, X64_64, X64_RCX, 12 - PAGE_SHIFT);
+	x64_alu_ri(e, X64_AND, X64_32, X64_RCX,
+	           (ARM64_PAGE_ENTRIES - 1) << PAGE_SHIFT);
+	x64_alu_rr(e, X64_ADD, X64_64, X64_RCX, X64_RBX);
+	x64_mov_rr(e, X64_64, X64_RDX, X64_RAX);
+	x64_alu_ri(e, X64_AND, X64_64, X64_RDX, -0x1000);
+	x64_alu_rm(e, X64_CMP, X64_64, X64_RDX, X64_RCX,
+	           pages + (int32_t)offsetof(Arm64Page, va));
+	slow_jump(j, X64_NE);
+	x64_alu_mi(e, X64_CMP, X64_32, X64_RCX,
+	           pages + (int32_t)offsetof(Arm64Page, el), (int32_t)a->el);
+	slow_jump(j, X64_NE);
+	x64_load(e, X64_64, X64_RDX, X64_RCX,
+	         pages + (int32_t)offsetof(Arm64Page, host));
+	x64_test_rr(e, X64_64, X64_RDX, X64_RDX);
+	slow_jump(j, X64_E);
+	x64_mov_rr(e, X64_32, X64_RCX, X64_RAX);
+	x64_alu_ri(e, X64_AND, X64_32, X64_RCX, 0xfff);
+	x64_alu_rr(e, X64_ADD, X64_64, X64_RDX, X64_RCX);
+}
+
+/* host = what a load of a writes to its register, from [RDX + disp]. */
+static void load_data(Arm64Jit *j, const MemAccess *a, X64Reg host,
+                      int32_t disp)
+{
+	unsigned bits = 8 * a->size;
+
+	if (a->size == 8)
+		x64_load(j->e, X64_64, host, X64_RDX, disp);
+	else if (a->signed_load)
+		x64_load_sx(j->e, a->regsize, bits, host, X64_RDX, disp);
+	else if (a->size == 4)
+		x64_load(j->e, X64_32, host, X64_RDX, disp);
+	else
+		x64_load_zx(j->e, bits, host, X64_RDX, disp);
+}
+
+/* [RDX + disp] = the low bytes of host that a store of a writes. */
+static void store_data(Arm64Jit *j, const MemAccess *a, X64Reg host,
+                       int32_t disp)
+{
+	if (a->size >= 4)
+		x64_store(j->e, a->size == 8 ? X64_64 : X64_32, X64_RDX, disp, host);
+	else
+		x64_store_narrow(j->e, 8 * a->size, X64_RDX, disp, host);
+}
+
+/*
+ * The access a of Rt, and of Rt2 for a pair, at the address in RAX. A
+ * store reads its registers before the writeback; a load pair with
+ * Rt == Rt2 leaves the second value, as the interpreter.
+ */
+static void access(Arm64Jit *j, const MemAccess *a, unsigned t, unsigned t2)
+{
+	host_address(j, a);
+	if (a->store) {
+		load_x(j, X64_64, X64_RSI, t);
+		store_data(j, a, X64_RSI, 0);
+		if (a->pair) {
+			load_x(j, X64_64, X64_RSI, t2);
+			store_data(j, a, X64_RSI, (int32_t)a->size);
+		}
+		return;
+	}
+	load_data(j, a, X64_RSI, 0);
+	if (a->pair)
+		load_data(j, a, X64_RDI, (int32_t)a->size);
+	store_x(j, t, X64_RSI);
+	if (a->pair)
+		store_x(j, t2, X64_RDI);
+}
+
+/* After the access: Xn or SP = the address in RAX, plus offset after it. */
+static void write_back(Arm64Jit *j, unsigned n, bool postindex, int32_t offset)
+{
+	if (postindex)
+		x64_alu_ri(j->e, X64_ADD, X64_64, X64_RAX, offset);
+	store_xsp(j, n, X64_RAX);
+}
+
+/*
+ * The addressing of the load/store register classes: an immediate offset,
+ * or Xm extended and shifted when m is not -1.
+ */
+typedef struct Addressing {
+	int32_t offset;
+	int m;
+	unsigned option, shift;
+	bool wback, postindex, unprivileged;
+} Addressing;
+
+/* As load_store_register() of load_store.c, for the general-purpose registers.
+ */
+static bool load_store_register(Arm64Jit *j, uint32_t insn,
+                                const Addressing *ad)
+{
+	Arm64RegisterAccess decoded;
+	unsigned n = field32(insn, 9, 5);
+	unsigned t = field32(insn, 4, 0);
+	bool wback = ad->wback;
+
+	if (!arm64_decode_register_access(field32(insn, 31, 30),
+	                                  field32(insn, 23, 22), &decoded))
+		return false;
+	if (decoded.prefetch) /* a hint: nothing to do */
+		return !wback && !ad->unprivileged;
+	if (wback && n == t && n != 31 && !decoded.store)
+		wback = false; /* Constraint_WBSUPPRESS */
+
+	MemAccess a = {
+		.size = decoded.size,
+		.store = decoded.store,
+		.signed_load = decoded.signed_load,
+		.regsize = decoded.regsize == 64 ? X64_64 : X64_32,
+		.el = ad->unprivileged && j->el == 1 ? 0 : j->el,
+	};
+
+	base_address(j, n);
+	if (ad->m >= 0) {
+		extend_x(j, X64_RCX, (unsigned)ad->m, ad->option, ad->shift);
+		x64_alu_rr(j->e, X64_ADD, X64_64, X64_RAX, X64_RCX);
+	} else if (!ad->postindex && ad->offset != 0) {
+		x64_alu_ri(j->e, X64_ADD, X64_64, X64_RAX, ad->offset);
+	}
+	access(j, &a, t, t);
+	if (wback)
+		write_back(j, n, ad->postindex, ad->offset);
+	slow_end(j, insn);
+	return true;
+}
+
+/* As load_literal() of load_store.c, for the general-purpose registers. */
+static bool load_literal(Arm64Jit *j, uint32_t insn)
+{
+	unsigned opc = field32(insn, 31, 30);
+	MemAccess a = {.size = 4, .regsize = X64_32, .el = j->el};
+
+	if (bit32(insn, 26)) /* SIMD&FP */
+		return false;
+	switch (opc) {
+	case 0: /* LDR, 32-bit */
+		break;
+	case 1: /* LDR, 64-bit */
+		a.size = 8;
+		a.regsize = X64_64;
+		break;
+	case 2: /* LDRSW */
+		a.signed_load = true;
+		a.regsize = X64_64;
+		break;
+	default: /* PRFM: a hint */
+		return true;
+	}
+	x64_mov_ri(j->e, X64_RAX,
+	           j->pc + sign_extend64(field32(insn, 23, 5) << 2, 21));
+	access(j, &a, field32(insn, 4, 0), 0);
+	slow_end(j, insn);
+	return true;
+}
+
+/* As load_store_pair() of load_store.c, for the general-purpose registers. */
+static bool load_store_pair(Arm64Jit *j, uint32_t insn, bool wback,
+                            bool postindex, bool no_allocate)
+{
+	unsigned opc = field32(insn, 31, 30);
+	bool load = bit32(insn, 22);
+	unsigned t2 = field32(insn, 14, 10);
+	unsigned n = field32(insn, 9, 5);
+	unsigned t = field32(insn, 4, 0);
+
+	if (bit32(insn, 26) || opc == 3)
+		return false;
+	if (opc == 1 && (!load || no_allocate))
+		return false;
+
+	unsigned scale = 2 + (opc >> 1);
+	int32_t offset =
+		(int32_t)(sign_extend64(field32(insn, 21, 15), 7) << scale);
+	MemAccess a = {
+		.size = 1u << scale,
+		.store = !load,
+		.signed_load = opc == 1, /* LDPSW */
+		.regsize = opc == 0 ? X64_32 : X64_64,
+		.el = j->el,
+		.pair = true,
+	};
+
+	if (wback && (t == n || t2 == n) && n != 31 && load)
+		wback = false; /* Constraint_WBSUPPRESS */
+	base_address(j, n);
+	if (!postindex && offset != 0)
+		x64_alu_ri(j->e, X64_ADD, X64_64, X64_RAX, offset);
+	access(j, &a, t, t2);
+	if (wback)
+		write_back(j, n, postindex, offset);
+	slow_end(j, insn);
+	return true;
+}
+
+/* Loads and Stores, as arm64_exec_load_store(). */
+static bool load_store(Arm64Jit *j, uint32_t insn)
+{
+	int32_t imm9 = (int32_t)sign_extend64(field32(insn, 20, 12), 9);
+	Addressing ad = {.offset = imm9, .m = -1};
+
+	switch (field32(insn, 29, 28)) {
+	case 0: /* exclusive and ordered, the structure classes */
+		return false;
+	case 1:
+		return !bit32(insn, 24) && load_literal(j, insn);
+	case 2:
+		switch (field32(insn, 24, 23)) {
+		case 0: /* no-allocate pair (offset) */
+			return load_store_pair(j, insn, false, false, true);
+		case 1: /* post-indexed */
+			return load_store_pair(j, insn, true, true, false);
+		case 2: /* offset */
+			return load_store_pair(j, insn, false, false, false);
+		default: /* pre-indexed */
+			return load_store_pair(j, insn, true, false, false);
+		}
+	default:
+		break;
+	}
+
+	/* xx11: the load/store register classes, SIMD&FP left. */
+	unsigned scale = field32(insn, 31, 30);
+
+	if (bit32(insn, 26))
+		return false;
+	if (bit32(insn, 24)) { /* unsigned immediate */
+		ad.offset = (int32_t)(field32(insn, 21, 10) << scale);
+		return load_store_register(j, insn, &ad);
+	}
+	if (bit32(insn, 21)) {
+		/* Register offset; atomics, LDRAA and LDRAB are left. */
+		if (field32(insn, 11, 10) != 2 || !(field32(insn, 15, 13) & 2))
+			return false;
+		ad.m = (int)field32(insn, 20, 16);
+		ad.option = field32(insn, 15, 13);
+		ad.shift = bit32(insn, 12) ? scale : 0;
+		return load_store_register(j, insn, &ad);
+	}
+	switch (field32(insn, 11, 10)) {
+	case 0: /* unscaled immediate */
+		break;
+	case 1: /* immediate post-indexed */
+		ad.wback = ad.postindex = true;
+		break;
+	case 2: /* unprivileged */
+		ad.unprivileged = true;
+		break;
+	default: /* immediate pre-indexed */
+		ad.wback = true;
+		break;
+	}
+	return load_store_register(j, insn, &ad);
+}
+
 bool arm64_jit_insn(Arm64Jit *j, uint32_t insn)
 {
 	switch (arm64_group(insn)) {
@@ -916,6 +1273,8 @@ bool arm64_jit_insn(Arm64Jit *j, uint32_t insn)
 		return dp_reg(j, insn);
 	case ARM64_GROUP_BRANCH_SYS:
 		return branch_sys(j, insn);
+	case ARM64_GROUP_LOAD_STORE:
+		return load_store(j, insn);
 	default:
 		return false;
 	}

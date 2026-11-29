@@ -23,8 +23,10 @@
 
 #include "core/machine.h"
 #include "cpu/arm64/cpu.h"
+#include "cpu/arm64/internal.h"
 #include "cpu/jit/cache.h"
 #include "test.h"
+#include "util/byteorder.h"
 #include "util/macros.h"
 
 #include <string.h>
@@ -1356,6 +1358,571 @@ static void test_blocks(void)
 	pair_free(&p);
 }
 
+/*
+ * Loads and stores (performance phase 3c). The state of a load or store
+ * holds addresses in its registers, mostly of DATA, which holds random
+ * bytes; at EL0 and EL1, stage 1 translation may be on, with pages
+ * that EL0 may access or not, read-only pages, the probe as Device
+ * memory, and the first GB mapped at ALIAS too. Each state runs twice
+ * from a cold TLB: the first access misses the page cache, the second
+ * finds it. Both sides must stay alike, the RAM where an access may
+ * write included, stops and exceptions too.
+ */
+
+#define DATA 0xc0000
+#define DATA_SIZE 0x20000
+#define L2 (TABLES + 0x1000)
+#define L3 (TABLES + 0x2000)
+#define ALIAS 0x40000000
+/* TCR_EL1: T0SZ 25, 39-bit VAs from level 1, 4KB granule; EPD1. */
+#define TCR_EL1_WALK (25 | UINT64_C(1) << 23)
+/* SCTLR_ELx: M, A, SA, SA0. */
+#define SCTLR_M 0x1
+#define SCTLR_C 0x4
+#define SCTLR_CHECKS 0x1a
+/* Two pages in DATA: EL1 only, and read-only. */
+#define DATA_EL1 (DATA + 0x10000)
+#define DATA_RO (DATA + 0x11000)
+/* A VA past the RAM, 512KB after CODE, that maps DATA_RO. */
+#define FAR_VA (CODE + 0x80000)
+
+/* AP[2:1] of the descriptor of the page of RAM i. */
+static uint64_t page_ap(uint64_t i)
+{
+	if (i == CODE >> 12 || i == VECTORS >> 12 || i == DATA_RO >> 12)
+		return 3 << 6; /* read-only, code at EL1 and EL0 */
+	if (i == DATA_EL1 >> 12)
+		return 0;
+	if (i == 0 || (i >= DATA >> 12 && i < (DATA + DATA_SIZE) >> 12))
+		return 1 << 6; /* read and write at EL1 and EL0 */
+	return 0;
+}
+
+/* The bytes of ldst_refill(). */
+static uint8_t ldst_refill_data[DATA_SIZE];
+
+/*
+ * The translation tables at TABLES: VA = PA in the first GB and at
+ * ALIAS, the RAM in pages of Normal memory (MAIR_EL1 attribute 0), the
+ * probe in a 2MB block of Device memory (attribute 1), FAR_VA to
+ * DATA_RO, all with AF.
+ */
+static void ldst_init(Pair *p)
+{
+	static uint8_t data[DATA_SIZE];
+
+	for (size_t i = 0; i < sizeof data; i++)
+		data[i] = (uint8_t)rnd();
+	for (size_t i = 0; i < sizeof ldst_refill_data; i++)
+		ldst_refill_data[i] = (uint8_t)rnd();
+	diff_init(p);
+	BOTH(p, s, {
+		Bus *bus = s->m->bus;
+
+		CHECK_EQ(bus_write(bus, TABLES, 8, L2 | 3), BUS_OK);
+		CHECK_EQ(bus_write(bus, TABLES + 8, 8, L2 | 3), BUS_OK);
+		CHECK_EQ(bus_write(bus, L2, 8, L3 | 3), BUS_OK);
+		CHECK_EQ(bus_write(bus, L2 + 8 * (PROBE >> 21), 8, PROBE | 0x405),
+		         BUS_OK);
+		for (uint64_t i = 0; i < 0x100; i++)
+			CHECK_EQ(
+				bus_write(bus, L3 + 8 * i, 8, i << 12 | page_ap(i) | 0x403),
+				BUS_OK);
+		CHECK_EQ(bus_write(bus, L3 + 8 * (FAR_VA >> 12), 8,
+		                   DATA_RO | 3 << 6 | 0x403),
+		         BUS_OK);
+		memcpy(bus_ram_pointer(bus, DATA, DATA_SIZE), data, DATA_SIZE);
+		s->c[0]->sys.ttbr0[1] = TABLES;
+		s->c[0]->sys.mair[1] = 0xff;
+	});
+}
+
+/*
+ * DATA on both sides = other random bytes than ldst_init() put there, so
+ * that a store run again with the same registers writes what was not there.
+ */
+static void ldst_refill(Pair *p)
+{
+	BOTH(p, s,
+	     memcpy(bus_ram_pointer(s->m->bus, DATA, DATA_SIZE), ldst_refill_data,
+	            DATA_SIZE));
+}
+
+/* A value for a register of a load or store: mostly an address of DATA. */
+static uint64_t address_value(void)
+{
+	uint64_t r = rnd();
+	uint64_t at = DATA + 0x1000 + rnd() % 0x10000;
+
+	switch (r % 16) {
+	case 0:
+	case 1:
+	case 2:
+		return at & ~UINT64_C(15);
+	case 3:
+		return at & ~UINT64_C(7);
+	case 4:
+		return at & ~UINT64_C(3);
+	case 5:
+		return at;
+	case 6: /* around the end of a page */
+		return (at | 0xfff) + 1 - 4 * (rnd() % 5) - (rnd() & 1) * (rnd() % 4);
+	case 7:
+		return ALIAS + (at & ~UINT64_C(7));
+	case 8:
+		return PROBE + 4 * (rnd() % 5);
+	case 9: /* a tag, which TBI may remove */
+		return (r & UINT64_C(0xff00000000000000)) | (at & ~UINT64_C(7));
+	case 10:
+		return DATA_EL1 + 8 * (rnd() % 0x400);
+	case 11:
+		return DATA_RO + 8 * (rnd() % 0x400);
+	case 12: /* an index */
+		return (uint64_t)((int64_t)(rnd() % 0x200) - 0x100);
+	case 13:
+		return rnd() % 0x100;
+	default:
+		return value();
+	}
+}
+
+/* Whether the RAM where loads and stores may write is the same. */
+static bool same_ram(const Pair *p)
+{
+	const uint8_t *a = bus_ram_pointer(p->interp.m->bus, 0, 0x100000);
+	const uint8_t *b = bus_ram_pointer(p->jit.m->bus, 0, 0x100000);
+
+	return memcmp(a, b, 0x9000) == 0 &&
+	       memcmp(a + CODE, b + CODE, 0x2000) == 0 &&
+	       memcmp(a + DATA, b + DATA, DATA_SIZE) == 0;
+}
+
+/* Run both sides for n instructions: they must stop alike, if they stop. */
+static void run_same(Pair *p, uint64_t n, uint32_t insn, int line)
+{
+	MachineStop a = machine_run(p->interp.m, n);
+	MachineStop b = machine_run(p->jit.m, n);
+
+	if (a == b && alike(p) && same_ram(p))
+		return;
+	if (reports++ < MAX_REPORTS) {
+		fprintf(stderr,
+		        "line %d: instruction 0x%08" PRIx32 ", EL%u: stop %d / %d, ",
+		        line, insn, p->interp.c[0]->el, (int)a, (int)b);
+		for (unsigned i = 0; i < 31; i++)
+			if (p->interp.c[0]->x[i] != p->jit.c[0]->x[i])
+				fprintf(stderr, "x%u 0x%" PRIx64 " / 0x%" PRIx64 ", ", i,
+				        p->interp.c[0]->x[i], p->jit.c[0]->x[i]);
+		fprintf(stderr, "RAM %s\n", same_ram(p) ? "same" : "differs");
+		same(p, line);
+	}
+	test_failures++;
+}
+
+/* A state of a load or store, applied to both sides as often as asked. */
+typedef struct LdstState {
+	uint64_t x[31], sp[4];
+	unsigned el;
+	bool sp_sel;
+	uint32_t daif;
+} LdstState;
+
+static void ldst_state(Pair *p, LdstState *st, unsigned el, bool sp_sel,
+                       bool mmu)
+{
+	uint64_t checks = rnd();
+
+	st->el = el;
+	st->sp_sel = sp_sel;
+	for (unsigned i = 0; i < 31; i++)
+		st->x[i] = address_value();
+	for (unsigned i = 0; i < 4; i++)
+		st->sp[i] = address_value();
+	random_state(p, el, sp_sel);
+	BOTH(p, s, {
+		Arm64Cpu *c = s->c[0];
+
+		for (unsigned e = 1; e < 4; e++)
+			c->sys.sctlr[e] =
+				(c->sys.sctlr[e] & ~(uint64_t)(SCTLR_CHECKS | SCTLR_M)) |
+				((checks >> (8 * e)) & SCTLR_CHECKS);
+		if (mmu)
+			c->sys.sctlr[1] |= SCTLR_M;
+		c->sys.tcr[1] |= TCR_EL1_WALK;
+		arm64_tlb_flush(c);
+		c->pc = WARM;
+	});
+	st->daif = p->interp.c[0]->daif;
+	run_same(p, 1, B_SELF, __LINE__); /* the fetch page cache for CODE */
+}
+
+/* Both sides at CODE in the state st, with no IRQ and open monitors. */
+static void ldst_apply(Pair *p, const LdstState *st)
+{
+	BOTH(p, s, {
+		Arm64Cpu *c = s->c[0];
+
+		memcpy(c->x, st->x, sizeof st->x);
+		memcpy(c->sp_el, st->sp, sizeof st->sp);
+		c->el = st->el;
+		c->sp_sel = st->sp_sel;
+		c->daif = st->daif;
+		c->pc = CODE;
+		c->cpu.state = CPU_RUNNING;
+		for (unsigned e = 1; e < 4; e++)
+			c->sys.esr[e] = 0;
+		irq_set(arm64_cpu_input(c, ARM64_INPUT_IRQ), false);
+		arm64_monitor_clear(c);
+	});
+}
+
+/*
+ * Classes of loads and stores. In a covered class, exactly the encodings
+ * that are not UNDEFINED have code of their own.
+ */
+static const InsnClass ldst_classes[] = {
+	{"load/store register (unsigned immediate)", 0x3f000000, 0x39000000, true,
+     true},
+	{"load/store register (immediate)", 0x3f200000, 0x38000000, true, true},
+	{"load/store register (register offset)", 0x3f200c00, 0x38200800, true,
+     true},
+	{"load/store register, bit 21 set", 0x3f200000, 0x38200000, true, true},
+	{"LDR, STR X (unsigned immediate)", 0xff800000, 0xf9000000, true, true},
+	{"LDR, STR X (immediate)", 0xffa00000, 0xf8000000, true, true},
+	/* imm19 below 0x1000: within 16KB after the instruction. */
+	{"load register (literal), near", 0x3ffe0000, 0x18000000, false, true},
+	{"load register (literal)", 0x3f000000, 0x18000000, false, true},
+	{"load/store pair", 0x3e000000, 0x28000000, true, true},
+	{"LDP, STP X", 0xfe000000, 0xa8000000, true, true},
+	{"exclusive and ordered", 0x3f000000, 0x08000000, true, false},
+	{"SIMD&FP register (unsigned immediate)", 0x3f000000, 0x3d000000, true,
+     false},
+	{"SIMD&FP pair", 0x3e000000, 0x2c000000, true, false},
+	{"SIMD structures", 0xbf000000, 0x0c000000, true, false},
+	{"SIMD&FP register (literal)", 0x3f000000, 0x1c000000, false, false},
+	/* RCpc and newer classes, UNDEFINED on Armv8.0 */
+	{"after the literals, bit 24 set", 0x3f000000, 0x19000000, true, false},
+};
+
+/* A random encoding of ldst_classes[k]. */
+static uint32_t ldst_encoding(unsigned k)
+{
+	const InsnClass *cl = &ldst_classes[k];
+	uint32_t insn = ((uint32_t)rnd() & ~cl->mask) | cl->value;
+	uint64_t r = rnd();
+
+	for (unsigned i = 0; cl->regs && i < 4; i++) {
+		static const unsigned at[4] = {0, 5, 10, 16};
+
+		if (((r >> (2 * i)) & 3) == 0)
+			insn |= 31u << at[i];
+	}
+	return insn;
+}
+
+/*
+ * Whether the last run took the exception of an UNDEFINED instruction at
+ * CODE to EL1. With PSTATE.SP set its vector is sync_handler's, whose
+ * first instruction raises none.
+ */
+static bool undefined_at_el1(const Pair *p)
+{
+	const Arm64Cpu *c = p->interp.c[0];
+
+	return c->sys.esr[1] != 0 && EC(c->sys.esr[1]) == 0 &&
+	       c->sys.elr[1] == CODE;
+}
+
+#define LDST_ENCODINGS 64
+
+static void test_loads_stores(void)
+{
+	Pair p;
+
+	ldst_init(&p);
+	for (unsigned k = 0; k < ARRAY_SIZE(ldst_classes); k++) {
+		int failures = test_failures;
+
+		for (unsigned i = 0; i < LDST_ENCODINGS; i++) {
+			uint32_t insn = ldst_encoding(k);
+			bool undef = false;
+
+			BOTH(&p, s, put(s, CODE, &insn, 1));
+			jit_cache_flush(p.jit.jit);
+			for (unsigned el = 0; el < 4; el++) {
+				for (unsigned n = 0; n < 4; n++) {
+					LdstState st;
+
+					ldst_state(&p, &st, el, n & 1, n & 2);
+					for (int rep = 0; rep < 2; rep++) {
+						if (rep == 1)
+							ldst_refill(&p);
+						ldst_apply(&p, &st);
+						run_same(&p, 2, insn, __LINE__);
+						if (el == 1 && rep == 0 && n == 1)
+							undef = undefined_at_el1(&p);
+					}
+				}
+			}
+			check_native(&p, 1, false, insn, ldst_classes[k].covered && !undef);
+			check_native(&p, 1, true, insn, ldst_classes[k].covered && !undef);
+		}
+		if (test_failures != failures)
+			fprintf(stderr, "class %s: %d failures\n", ldst_classes[k].name,
+			        test_failures - failures);
+	}
+	pair_free(&p);
+}
+
+#define LDR_X0_X1 0xf9400020      /* ldr x0, [x1] */
+#define LDUR_X0_X1_1 0xf8401020   /* ldur x0, [x1, #1] */
+#define LDRB_W0_X1_1 0x39400420   /* ldrb w0, [x1, #1] */
+#define LDURH_W0_X1_1 0x78401020  /* ldurh w0, [x1, #1] */
+#define LDRH_W0_X1_2 0x79400420   /* ldrh w0, [x1, #2] */
+#define LDR_X0_SP 0xf94003e0      /* ldr x0, [sp] */
+#define LDP_X0_X2_X1 0xa9400820   /* ldp x0, x2, [x1] */
+#define LDP_W0_W2_X1 0x29400820   /* ldp w0, w2, [x1] */
+#define STR_X0_X1 0xf9000020      /* str x0, [x1] */
+#define STP_X0_X2_X1 0xa9000820   /* stp x0, x2, [x1] */
+#define LDXR_X3_X4 0xc85f7c83     /* ldxr x3, [x4] */
+#define LDTR_X2_X1 0xf8400822     /* ldtr x2, [x1] */
+#define LDR_X2_X3 0xf9400062      /* ldr x2, [x3] */
+#define LDR_X0_X9 0xf9400120      /* ldr x0, [x9] */
+#define LDR_X0_LIT8 0x58000040    /* ldr x0, . + 8 */
+#define PRFM_X1 0xf9800020        /* prfm pldl1keep, [x1] */
+#define LDRB_W0_SP 0x394003e0     /* ldrb w0, [sp] */
+#define LDR_X0_X1_8 0xf8408420    /* ldr x0, [x1], #8 */
+#define LDR_X1_X1_8 0xf8408421    /* ldr x1, [x1], #8 */
+#define STR_X1_X1_8 0xf8008c21    /* str x1, [x1, #8]! */
+#define LDTR_X2_X1_8 0xf8408822   /* ldtr x2, [x1, #8] */
+#define MOVZ_X0_16 0xd2800200     /* movz x0, #16 */
+#define LDR_X2_X1_X0 0xf8606822   /* ldr x2, [x1, x0] */
+#define LDR_X0_UXTW 0xf8634820    /* ldr x0, [x1, w3, uxtw] */
+#define LDR_X0_SXTW 0xf863c820    /* ldr x0, [x1, w3, sxtw] */
+#define LDR_X0_LITM8 0x58ffffc0   /* ldr x0, . - 8 */
+#define LDR_X0_LIT512K 0x58400000 /* ldr x0, . + 0x80000 */
+#define LDRSW_X0_LIT0 0x98000000  /* ldrsw x0, . (itself: negative) */
+#define STR_X8_X1 0xf9000028      /* str x8, [x1] */
+#define LDPSW_X0_X2_X1 0x69400820 /* ldpsw x0, x2, [x1] */
+
+/*
+ * Blocks of loads and stores whose second run takes the slow path a known
+ * number of times: the checks of the code, one by one. At EL1 with
+ * stage 1 translation unless said; SCTLR_ELx.A and SA clear.
+ */
+typedef struct FastCase {
+	const char *name;
+	uint32_t code[3]; /* B_SELF after them */
+	unsigned el;
+	bool mmu;
+	uint64_t x1, x3, sp;
+	unsigned slow;
+} FastCase;
+
+#define PAGE (DATA + 0x2000)
+
+static const FastCase fast_cases[] = {
+	{"aligned", {LDR_X0_X1}, 1, true, PAGE, 0, 0, 0},
+	{"aligned, MMU off", {LDR_X0_X1}, 1, false, PAGE, 0, 0, 0},
+	{"aligned, EL3", {LDR_X0_X1}, 3, false, PAGE, 0, 0, 0},
+	{"aligned, EL0", {LDR_X0_X1}, 0, true, PAGE, 0, 0, 0},
+	{"EL0, no access", {LDR_X0_X1}, 0, true, DATA_EL1, 0, 0, 1},
+	{"unaligned", {LDUR_X0_X1_1}, 1, true, PAGE, 0, 0, 1},
+	{"byte", {LDRB_W0_X1_1}, 1, true, PAGE, 0, 0, 0},
+	{"halfword, unaligned", {LDURH_W0_X1_1}, 1, true, PAGE, 0, 0, 1},
+	{"halfword", {LDRH_W0_X1_2}, 1, true, PAGE, 0, 0, 0},
+	{"SP", {LDR_X0_SP}, 1, true, 0, 0, PAGE, 0},
+	{"SP not aligned to 16", {LDR_X0_SP}, 1, true, 0, 0, PAGE + 8, 1},
+	{"pair", {LDP_X0_X2_X1}, 1, true, PAGE, 0, 0, 0},
+	{"pair at a page's end", {LDP_X0_X2_X1}, 1, true, PAGE + 0xff0, 0, 0, 0},
+	{"pair across pages", {LDP_X0_X2_X1}, 1, true, PAGE + 0xff8, 0, 0, 1},
+	{"pair of W", {LDP_W0_W2_X1}, 1, true, PAGE + 0xff8, 0, 0, 0},
+	{"pair of W across", {LDP_W0_W2_X1}, 1, true, PAGE + 0xffc, 0, 0, 1},
+	{"pair, unaligned", {LDP_W0_W2_X1}, 1, true, PAGE + 2, 0, 0, 1},
+	{"store", {STR_X0_X1}, 1, true, PAGE, 0, 0, 0},
+	{"store pair", {STP_X0_X2_X1}, 1, true, PAGE + 0xff0, 0, 0, 0},
+	{"store, read-only", {STR_X0_X1}, 1, true, DATA_RO, 0, 0, 1},
+	{"store, monitor", {LDXR_X3_X4, STR_X0_X1}, 1, true, PAGE, 0, 0, 1},
+	{"another EL", {LDR_X0_X1, LDTR_X2_X1}, 1, true, PAGE, 0, 0, 2},
+	{"another VA", {LDR_X0_X1, LDR_X2_X3}, 1, true, PAGE, ALIAS + PAGE, 0, 2},
+	{"the same page", {LDR_X0_X1, LDR_X2_X3}, 1, true, PAGE, PAGE + 8, 0, 0},
+	{"MMIO", {LDR_X0_X9}, 1, true, 0, 0, 0, 1},
+	{"MMIO after two", {ADD_X5, ADD_X5, LDR_X0_X9}, 3, false, 0, 0, 0, 1},
+	{"literal", {LDR_X0_LIT8}, 1, true, 0, 0, 0, 0},
+	{"prefetch", {PRFM_X1}, 3, false, 0x20000000, 0, 0, 0},
+	{"odd page", {LDR_X0_X1}, 1, true, PAGE + 0x1000, 0, 0, 0},
+	{"byte, SP not aligned to 16", {LDRB_W0_SP}, 1, true, 0, 0, PAGE + 1, 1},
+	{"post-indexed", {LDR_X0_X1_8}, 1, true, PAGE, 0, 0, 0},
+	{"post-indexed, base loaded", {LDR_X1_X1_8}, 1, true, PAGE, 0, 0, 0},
+	{"pre-indexed, base stored", {STR_X1_X1_8}, 1, true, PAGE, 0, 0, 0},
+	{"unprivileged, EL0", {LDTR_X2_X1_8}, 0, true, PAGE, 0, 0, 0},
+	{"register X0", {MOVZ_X0_16, LDR_X2_X1_X0}, 1, true, PAGE, 0, 0, 0},
+	{"register, UXTW", {LDR_X0_UXTW}, 1, true, PAGE, 0x180, 0, 0},
+	{"register, SXTW", {LDR_X0_SXTW}, 1, true, PAGE + 0x10, 0xfffffff8, 0, 0},
+	{"literal before", {LDR_X0_LITM8}, 1, true, 0, 0, 0, 0},
+	{"literal 512KB on", {LDR_X0_LIT512K}, 1, true, 0, 0, 0, 0},
+	{"LDRSW literal", {LDRSW_X0_LIT0}, 1, true, 0, 0, 0, 0},
+	{"LDPSW", {STR_X8_X1, LDPSW_X0_X2_X1}, 1, true, PAGE, 0, 0, 0},
+};
+
+/* Run the block of f, the second time with the count of its slow paths. */
+static void fast_case(Pair *p, const FastCase *f)
+{
+	uint32_t code[4];
+	unsigned n = 0;
+	LdstState st = {.el = f->el, .sp_sel = true};
+
+	while (n < 3 && f->code[n] != 0)
+		code[n] = f->code[n], n++;
+	code[n] = B_SELF;
+	BOTH(p, s, put(s, CODE, code, n + 1));
+	jit_cache_flush(p->jit.jit);
+	for (unsigned i = 0; i < 31; i++)
+		st.x[i] = UINT64_C(0x1111111111111111) * (i + 1);
+	st.x[1] = f->x1;
+	st.x[3] = f->x3;
+	st.x[4] = DATA + 0x5000;
+	st.x[9] = PROBE;
+	st.sp[f->el] = f->sp;
+	random_state(p, f->el, true);
+	BOTH(p, s, {
+		Arm64Cpu *c = s->c[0];
+
+		for (unsigned e = 1; e < 4; e++)
+			c->sys.sctlr[e] &= ~(uint64_t)(SCTLR_CHECKS | SCTLR_M);
+		if (f->mmu) /* C too: the monitor of LDXR needs it */
+			c->sys.sctlr[1] |= SCTLR_M | SCTLR_C;
+		c->sys.tcr[1] = TCR_EL1_WALK;
+		arm64_tlb_flush(c);
+		c->pc = WARM;
+	});
+	st.daif = p->interp.c[0]->daif;
+	run_same(p, 1, B_SELF, __LINE__);
+	ldst_apply(p, &st);
+	run_same(p, n + 1, code[0], __LINE__);
+
+	uint64_t slow = p->jit.jit->slow;
+
+	ldst_refill(p);
+	ldst_apply(p, &st);
+	run_same(p, n + 1, code[0], __LINE__);
+	if (p->jit.jit->slow - slow != f->slow) {
+		fprintf(stderr, "%s: %" PRIu64 " slow paths, not %u\n", f->name,
+		        p->jit.jit->slow - slow, f->slow);
+		test_failures++;
+	}
+	if (p->jit.c[0]->pc != CODE + 4 * n && f->slow == 0) {
+		fprintf(stderr, "%s: at 0x%" PRIx64 "\n", f->name, p->jit.c[0]->pc);
+		test_failures++;
+	}
+}
+
+static void test_fast_path(void)
+{
+	Pair p;
+
+	ldst_init(&p);
+	for (size_t i = 0; i < ARRAY_SIZE(fast_cases); i++)
+		fast_case(&p, &fast_cases[i]);
+	pair_free(&p);
+}
+
+/*
+ * A store to a page that the write page cache held when a block was
+ * translated from it since: the entry is still there, without its host
+ * memory, and the store takes the slow path, which drops the block.
+ */
+static void test_watched_store(void)
+{
+	static const uint32_t code[] = {STR_X0_X1, B_SELF};
+	uint32_t b_self = B_SELF;
+	uint64_t other = CODE + 0x1000;
+	const Arm64Page *entry;
+	LdstState st = {.el = 3, .sp_sel = true};
+	Pair p;
+
+	ldst_init(&p);
+	BOTH(&p, s, put(s, CODE, code, 2));
+	BOTH(&p, s, put(s, other, &b_self, 1));
+	st.x[0] = 0x0123456789abcdef;
+	st.x[1] = other + 0x800;
+	random_state(&p, 3, true);
+	st.daif = p.interp.c[0]->daif;
+	BOTH(&p, s, s->c[0]->pc = WARM);
+	run_same(&p, 1, B_SELF, __LINE__);
+	ldst_apply(&p, &st);
+	run_same(&p, 2, STR_X0_X1, __LINE__); /* fills the entry */
+	entry = &p.jit.c[0]->pages[ARM64_PAGE_WRITE][(other >> 12) & 63];
+	CHECK_EQ(entry->va, other);
+	CHECK(entry->host != NULL);
+
+	/* The interpreter fetches B_SELF there, then the JIT translates it. */
+	BOTH(&p, s, s->c[0]->pc = other);
+	run_same(&p, 1, B_SELF, __LINE__);
+	run_same(&p, 1, B_SELF, __LINE__);
+	CHECK_EQ(entry->va, other);
+	CHECK(entry->host == NULL);
+
+	uint64_t slow = p.jit.jit->slow, dropped = p.jit.jit->dropped;
+
+	st.x[0] = 0xfedcba9876543210;
+	ldst_apply(&p, &st);
+	run_same(&p, 2, STR_X0_X1, __LINE__);
+	CHECK_EQ(p.jit.jit->slow, slow + 1);
+	CHECK_EQ(p.jit.jit->dropped, dropped + 1);
+	CHECK_EQ(load_le64(bus_ram_pointer(p.jit.m->bus, other + 0x800, 8)),
+	         0xfedcba9876543210);
+	pair_free(&p);
+}
+
+/*
+ * Blocks of loads and stores mixed with data processing and with loads
+ * of the probe's time, which counts the instructions before them, in the
+ * state of a load or store at EL1 or EL3: each run twice in full, then
+ * in small turns.
+ */
+static void test_ldst_blocks(void)
+{
+	static const uint64_t turns[] = {1, 2, 3, 5, 7};
+	Pair p;
+
+	ldst_init(&p);
+	for (unsigned t = 0; t < 300; t++) {
+		uint32_t code[17];
+		unsigned n = 0, len = 2 + (unsigned)(rnd() % 15);
+		unsigned el = rnd() & 1 ? 1 : 3;
+		LdstState st;
+
+		while (n + 1 < len) {
+			switch (rnd() % 6) {
+			case 0:
+				code[n++] = LDR_X0_X9;
+				break;
+			case 1:
+				code[n++] = encoding((unsigned)(rnd() % DP_CLASSES));
+				break;
+			default:
+				/* The covered classes. */
+				code[n++] = ldst_encoding((unsigned)(rnd() % 10));
+				break;
+			}
+		}
+		code[n++] = B_SELF;
+		BOTH(&p, s, put(s, CODE, code, n));
+		jit_cache_flush(p.jit.jit);
+		ldst_state(&p, &st, el, rnd() & 1, rnd() & 1);
+		st.x[9] = PROBE;
+		for (int rep = 0; rep < 2; rep++) {
+			ldst_apply(&p, &st);
+			run_same(&p, n, code[0], __LINE__);
+		}
+		ldst_apply(&p, &st);
+		for (unsigned i = 0; i < ARRAY_SIZE(turns); i++)
+			run_same(&p, turns[i], code[0], __LINE__);
+	}
+	pair_free(&p);
+}
+
 int main(void)
 {
 	alarm(60); /* a mutant may loop in translated code */
@@ -1379,6 +1946,10 @@ int main(void)
 	RUN_TEST(test_flags);
 	RUN_TEST(test_conditions);
 	RUN_TEST(test_blocks);
+	RUN_TEST(test_loads_stores);
+	RUN_TEST(test_fast_path);
+	RUN_TEST(test_watched_store);
+	RUN_TEST(test_ldst_blocks);
 	return test_summary();
 }
 

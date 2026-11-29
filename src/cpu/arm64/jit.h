@@ -31,6 +31,36 @@
 /* A field of Arm64Cpu, as a displacement from RBX. */
 #define ARM64_JIT_OFF(field) ((int32_t)offsetof(Arm64Cpu, field))
 
+/*
+ * The most instructions in a block. A block runs only when the turn has
+ * room for all of it, and a turn is at most MACHINE_SLICE_NS (1000
+ * instructions), less when an event is near; longer blocks would leave
+ * more of each turn to the interpreter. Guest code branches every few
+ * instructions (Phase 3.0 of the performance notes: 20 % branches), so
+ * few blocks reach it. A choice of this model.
+ */
+#define ARM64_JIT_BLOCK_MAX 64
+
+/* The most jumps that the code of one instruction makes to its slow path. */
+#define ARM64_JIT_SLOW_JUMPS 8
+
+/*
+ * The slow path of an instruction with code of its own (a load or a
+ * store): where its code cannot finish it, before it has changed
+ * anything, it jumps out of line to a call of the interpreter, which
+ * executes the whole instruction, and then comes back after the code, or
+ * leaves the block. jit.c writes these calls after the block's return.
+ */
+typedef struct Arm64JitSlow {
+	X64Label from[ARM64_JIT_SLOW_JUMPS]; /* the jumps to it */
+	unsigned jumps;
+	size_t back;   /* the position after the instruction's code */
+	uint32_t insn; /* the instruction */
+	uint64_t pc;   /* its address */
+	unsigned
+		pending; /* instructions before it that the block has not counted */
+} Arm64JitSlow;
+
 /* The translation of one block, as it goes. */
 typedef struct Arm64Jit {
 	X64Emitter *e;
@@ -40,15 +70,19 @@ typedef struct Arm64Jit {
 	 * is always the same one.
 	 */
 	unsigned el;
-	int32_t sp;  /* the stack pointer's displacement from RBX */
-	uint64_t pc; /* the address of the instruction being translated */
-	bool pc_set; /* a branch stored the PC; false before */
+	int32_t sp;       /* the stack pointer's displacement from RBX */
+	uint64_t pc;      /* the address of the instruction being translated */
+	bool pc_set;      /* a branch stored the PC; false before */
+	unsigned pending; /* instructions before this one not counted yet */
+	Arm64JitSlow slow[ARM64_JIT_BLOCK_MAX]; /* the slow paths, in order */
+	unsigned num_slow;
 } Arm64Jit;
 
 /*
  * From jit_insn.c: write the code of insn, the instruction at j->pc,
  * after which the block has nothing to do but count it; the code of a
- * branch also stores the PC, and sets j->pc_set. Returns false, having
+ * branch also stores the PC, and sets j->pc_set; the code of a load or a
+ * store adds its slow path to j->slow. Returns false, having
  * written nothing, when the interpreter has to execute insn: an
  * instruction that jit_insn.c does not translate, or an encoding that is
  * UNDEFINED.
