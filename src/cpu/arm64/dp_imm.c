@@ -87,9 +87,9 @@ static uint64_t replicate(uint64_t element, unsigned esize, unsigned datasize)
  * from 2 to 64. Each holds s + 1 one bits rotated right by r. N:imms
  * encodes esize and s together; immr encodes r.
  */
-static bool decode_bit_masks(unsigned datasize, unsigned imm_n, unsigned imms,
-                             unsigned immr, bool immediate, uint64_t *wmask,
-                             uint64_t *tmask)
+bool arm64_decode_bit_masks(unsigned datasize, unsigned imm_n, unsigned imms,
+                            unsigned immr, bool immediate, uint64_t *wmask,
+                            uint64_t *tmask)
 {
 	/* len = HighestSetBitNZ(N:NOT(imms)), so that esize = 2^len. */
 	unsigned size_bits = imm_n << 6 | (~imms & 0x3f);
@@ -135,8 +135,8 @@ static Arm64Exec logical_imm(Arm64Cpu *c, uint32_t insn)
 
 	if (datasize == 32 && imm_n)
 		return ARM64_EXEC_UNDEFINED;
-	if (!decode_bit_masks(datasize, imm_n, field32(insn, 15, 10),
-	                      field32(insn, 21, 16), true, &imm, &tmask))
+	if (!arm64_decode_bit_masks(datasize, imm_n, field32(insn, 15, 10),
+	                            field32(insn, 21, 16), true, &imm, &tmask))
 		return ARM64_EXEC_UNDEFINED;
 
 	/* Rn is a general-purpose register here, never SP. */
@@ -221,7 +221,8 @@ static Arm64Exec bitfield(Arm64Cpu *c, uint32_t insn)
 	/* N must equal sf, and a 32-bit form has no bit 32 to name. */
 	if (imm_n != sf || (datasize == 32 && (immr >= 32 || imms >= 32)))
 		return ARM64_EXEC_UNDEFINED;
-	if (!decode_bit_masks(datasize, imm_n, imms, immr, false, &wmask, &tmask))
+	if (!arm64_decode_bit_masks(datasize, imm_n, imms, immr, false, &wmask,
+	                            &tmask))
 		return ARM64_EXEC_UNDEFINED;
 
 	uint64_t mask = datasize_mask(datasize);

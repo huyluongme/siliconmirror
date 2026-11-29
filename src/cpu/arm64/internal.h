@@ -340,6 +340,15 @@ Arm64Exec arm64_exec_load_store(Arm64Cpu *c, uint32_t insn);
 Arm64Exec arm64_exec_simd_fp(Arm64Cpu *c, uint32_t insn);
 
 /*
+ * DecodeBitMasks() from J1.2.3.19, for M = datasize, in dp_imm.c: the
+ * masks of the logical immediates (immediate) and the bitfield moves.
+ * Returns false where the pseudocode calls Undefined().
+ */
+bool arm64_decode_bit_masks(unsigned datasize, unsigned imm_n, unsigned imms,
+                            unsigned immr, bool immediate, uint64_t *wmask,
+                            uint64_t *tmask);
+
+/*
  * The integer classes of the SIMD&FP group, from simd_int.c, for simd.c:
  * Advanced SIMD two-register miscellaneous and across lanes, and their
  * scalar forms, with scalar pairwise. scalar picks the scalar class.

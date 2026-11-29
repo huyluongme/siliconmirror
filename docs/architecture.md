@@ -267,7 +267,8 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
   fills that cache. The cache key is (PA, VA, Exception level,
   PSTATE.SP), so the code may take the stack pointer as fixed.
 - `jit_insn.c` gives an instruction x86-64 code of its own when it
-  covers it (phase 3b: integer data processing and branches, so far),
+  covers it (phase 3b: the integer data processing instructions but
+  CRC32, and the branches, so far),
   decoded as the interpreter decodes it; every other instruction, and
   every UNDEFINED encoding, is a call of the interpreter's step without
   its fetch (`arm64_step_insn()`). The guest's registers stay in

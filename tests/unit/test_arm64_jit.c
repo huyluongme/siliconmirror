@@ -973,13 +973,40 @@ typedef struct InsnClass {
 	bool covered; /* by jit_insn.c */
 } InsnClass;
 
-/* The first five are data processing classes that jit_insn.c covers. */
+/*
+ * The first DP_CLASSES are data processing classes that jit_insn.c
+ * covers, some narrowed to make valid encodings more frequent.
+ */
 static const InsnClass classes[] = {
 	{"ADR, ADRP", 0x1f000000, 0x10000000, true, true},
 	{"ADD, SUB (immediate)", 0x1f800000, 0x11000000, true, true},
 	{"MOVN, MOVZ, MOVK", 0x1f800000, 0x12800000, true, true},
 	{"logical (shifted register)", 0x1f000000, 0x0a000000, true, true},
 	{"ADD, SUB (shifted register)", 0x1f200000, 0x0b000000, true, true},
+	{"logical (immediate)", 0x1f800000, 0x12000000, true, true},
+	{"bitfield, EXTR", 0x1f000000, 0x13000000, true, true},
+	/* sf = N = 1; sf = N = 0 with immr and imms below 32. */
+	{"bitfield (64-bit)", 0x9fc00000, 0x93400000, true, true},
+	{"bitfield (32-bit)", 0x9fe08000, 0x13000000, true, true},
+	{"EXTR (64-bit)", 0xffe00000, 0x93c00000, true, true},
+	{"EXTR (32-bit)", 0xffe08000, 0x13800000, true, true},
+	{"ADD, SUB (extended register)", 0x1f200000, 0x0b200000, true, true},
+	/* opt = 0, imm3 below 4. */
+	{"ADD, SUB (extended register), valid", 0x1fe01000, 0x0b200000, true, true},
+	{"data processing (register), op1 = 1", 0x1f000000, 0x1a000000, true, true},
+	{"data processing (register), op1 = 1, op2 = 1xxx", 0x1f000000, 0x1b000000,
+     true, true},
+	{"ADC, SBC", 0x1fe0fc00, 0x1a000000, true, true},
+	/* S = 1, o2 = o3 = 0. */
+	{"CCMP, CCMN", 0x3fe00410, 0x3a400000, true, true},
+	/* S = 0, op2 = 0x. */
+	{"CSEL, CSINC, CSINV, CSNEG", 0x3fe00800, 0x1a800000, true, true},
+	/* S = 0, opcode 00xxxx. */
+	{"data processing (2 source)", 0x7fe0c000, 0x1ac00000, true, true},
+	/* S = 0, opcode2 = 0, opcode 000xxx. */
+	{"data processing (1 source)", 0x7fffe000, 0x5ac00000, true, true},
+	/* op54 = 0. */
+	{"data processing (3 source)", 0x7f000000, 0x1b000000, true, true},
 	{"B, BL", 0x7c000000, 0x14000000, false, true},
 	{"CBZ, CBNZ", 0x7e000000, 0x34000000, false, true},
 	{"TBZ, TBNZ", 0x7e000000, 0x36000000, false, true},
@@ -993,14 +1020,16 @@ static const InsnClass classes[] = {
 	/* The interpreter's, each one. */
 	{"ADD, SUB (immediate, with tags), MIN, MAX (immediate)", 0x1f800000,
      0x11800000, true, false},
-	{"logical (immediate)", 0x1f800000, 0x12000000, true, false},
-	{"bitfield, EXTR", 0x1f000000, 0x13000000, true, false},
-	{"ADD, SUB (extended register)", 0x1f200000, 0x0b200000, true, false},
-	{"data processing (register), op1 = 1", 0x1f000000, 0x1a000000, true,
-     false},
-	{"data processing (register), op1 = 1, op2 = 1xxx", 0x1f000000, 0x1b000000,
-     true, false},
+	{"CRC32, CRC32C", 0x7fe0e000, 0x1ac04000, true, false},
 };
+
+#define DP_CLASSES 21
+
+/* CRC32 and CRC32C, which jit_insn.c leaves in the classes it covers. */
+static bool crc32(uint32_t insn)
+{
+	return (insn & 0x7fe0e000) == 0x1ac04000;
+}
 
 /* A random encoding of class k. */
 static uint32_t encoding(unsigned k)
@@ -1036,7 +1065,7 @@ static void test_insns(void)
 			uint32_t insn = encoding(k);
 			bool executed = check_insn(&p, insn);
 
-			executed = executed && classes[k].covered;
+			executed = executed && classes[k].covered && !crc32(insn);
 			check_native(&p, 1, false, insn, executed);
 			check_native(&p, 1, true, insn, executed);
 		}
@@ -1132,9 +1161,58 @@ static void test_wrapping(void)
 	pair_free(&p);
 }
 
+/* Whether insn is in Data Processing -- Immediate or -- Register. */
+static bool data_processing(uint32_t insn)
+{
+	return (insn >> 26 & 7) == 4 || (insn >> 25 & 7) == 5;
+}
+
 /*
- * The flags of the instructions that set them, for each pair of edges
- * in X1 and X2, at EL3.
+ * Each instruction below, of a class that jit_insn.c covers, and each
+ * encoding one bit away from it that is still data processing: code of
+ * its own exactly when the interpreter executes it. Random encodings
+ * seldom hit one value of a field, such as immr = 32 at 32 bits, which
+ * one flip from 0 makes; or a bit that a class of the table fixes, such
+ * as the top bit of the opcode of the 2 source instructions.
+ */
+static void test_bit_flips(void)
+{
+	static const uint32_t insns[] = {
+		0x13000020, /* sbfx w0, w1, #0, #1 */
+		0x33000020, /* bfxil w0, w1, #0, #1 */
+		0xd3400020, /* ubfx x0, x1, #0, #1 */
+		0x13820020, /* extr w0, w1, w2, #0 */
+		0x93c20020, /* extr x0, x1, x2, #0 */
+		0x12000020, /* and w0, w1, #0x1 */
+		0x0b220020, /* add w0, w1, w2, uxtb */
+		0x1a020020, /* adc w0, w1, w2 */
+		0x7a420020, /* ccmp w1, w2, #0x0, eq */
+		0x1a820020, /* csel w0, w1, w2, eq */
+		0x1ac20820, /* udiv w0, w1, w2 */
+		0x5ac00020, /* rbit w0, w1 */
+		0x1b020c20, /* madd w0, w1, w2, w3 */
+	};
+	Pair p;
+
+	diff_init(&p);
+	for (unsigned i = 0; i < ARRAY_SIZE(insns); i++)
+		for (unsigned b = 0; b <= 32; b++) {
+			uint32_t insn = insns[i] ^ (b < 32 ? UINT32_C(1) << b : 0);
+			bool executed;
+
+			if (!data_processing(insn))
+				continue;
+			executed = check_insn(&p, insn) && !crc32(insn);
+			check_native(&p, 1, false, insn, executed);
+			check_native(&p, 1, true, insn, executed);
+		}
+	pair_free(&p);
+}
+
+/*
+ * The instructions that set flags, and those with special cases (the
+ * divides, multiplies, shifts by a register, counts), for each pair of
+ * edges in X1 and X2, at EL3, with X3 and NZCV random.
  */
 static void test_flags(void)
 {
@@ -1151,6 +1229,40 @@ static void test_flags(void)
 		0xb1000420, /* adds x0, x1, #1 */
 		0x713ffc20, /* subs w0, w1, #0xfff */
 		0xeb0203e0, /* negs x0, x2 */
+		0xba020020, /* adcs x0, x1, x2 */
+		0x3a020020, /* adcs w0, w1, w2 */
+		0xfa020020, /* sbcs x0, x1, x2 */
+		0x7a020020, /* sbcs w0, w1, w2 */
+		0x9a020020, /* adc x0, x1, x2 */
+		0xfa421025, /* ccmp x1, x2, #0x5, ne */
+		0x3a42202a, /* ccmn w1, w2, #0xa, cs */
+		0x7a5fa823, /* ccmp w1, #0x1f, #0x3, ge */
+		0xab22c820, /* adds x0, x1, w2, sxtw #2 */
+		0x6b221020, /* subs w0, w1, w2, uxtb #4 */
+		0xeb22e03f, /* cmp x1, x2, sxtx */
+		0xf2089c20, /* ands x0, x1, #0xff00ff00ff00ff00 */
+		0x7201043f, /* tst w1, #0x80000001 */
+		0x9ac20c20, /* sdiv x0, x1, x2 */
+		0x1ac20c20, /* sdiv w0, w1, w2 */
+		0x9ac20820, /* udiv x0, x1, x2 */
+		0x1ac20820, /* udiv w0, w1, w2 */
+		0x9b427c20, /* smulh x0, x1, x2 */
+		0x9bc27c20, /* umulh x0, x1, x2 */
+		0x9b020c20, /* madd x0, x1, x2, x3 */
+		0x1b028c20, /* msub w0, w1, w2, w3 */
+		0x9b220c20, /* smaddl x0, w1, w2, x3 */
+		0x9ba28c20, /* umsubl x0, w1, w2, x3 */
+		0x9ac22020, /* lsl x0, x1, x2 */
+		0x1ac22820, /* asr w0, w1, w2 */
+		0x9ac22c20, /* ror x0, x1, x2 */
+		0x1ac22420, /* lsr w0, w1, w2 */
+		0xda82b420, /* csneg x0, x1, x2, lt */
+		0x1a828420, /* csinc w0, w1, w2, hi */
+		0xdac01020, /* clz x0, x1 */
+		0x5ac01420, /* cls w0, w1 */
+		0xdac01440, /* cls x0, x2 */
+		0xdac00020, /* rbit x0, x1 */
+		0x5ac00420, /* rev16 w0, w1 */
 	};
 	Pair p;
 
@@ -1223,7 +1335,7 @@ static void test_blocks(void)
 				code[n++] = LDR_X11_X10;
 				break;
 			default:
-				code[n++] = encoding((unsigned)(rnd() % 5));
+				code[n++] = encoding((unsigned)(rnd() % DP_CLASSES));
 				break;
 			}
 		}
@@ -1263,6 +1375,7 @@ int main(void)
 	RUN_TEST(test_insns);
 	RUN_TEST(test_branch_fields);
 	RUN_TEST(test_wrapping);
+	RUN_TEST(test_bit_flips);
 	RUN_TEST(test_flags);
 	RUN_TEST(test_conditions);
 	RUN_TEST(test_blocks);
