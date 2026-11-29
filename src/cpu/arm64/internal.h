@@ -337,6 +337,24 @@ Arm64Exec arm64_exec_dp_imm(Arm64Cpu *c, uint32_t insn);
 Arm64Exec arm64_exec_branch_sys(Arm64Cpu *c, uint32_t insn);
 Arm64Exec arm64_exec_dp_reg(Arm64Cpu *c, uint32_t insn);
 Arm64Exec arm64_exec_load_store(Arm64Cpu *c, uint32_t insn);
+
+/*
+ * A load or store of one general-purpose register, in load_store.c, which
+ * the JIT shares. arm64_decode_register_access() decodes size (bits
+ * 31:30) and opc (bits 23:22) of the load/store register classes, from
+ * their tables in C4.1, for VR = 0; it returns false for UNALLOCATED
+ * combinations.
+ */
+typedef struct Arm64RegisterAccess {
+	unsigned size; /* bytes accessed: 1, 2, 4 or 8 */
+	bool store;
+	bool signed_load; /* sign-extend the data instead of zero-extending */
+	unsigned regsize; /* bits written to Rt by a load: 32 or 64 */
+	bool prefetch;    /* PRFM or PRFUM */
+} Arm64RegisterAccess;
+
+bool arm64_decode_register_access(unsigned size, unsigned opc,
+                                  Arm64RegisterAccess *access);
 Arm64Exec arm64_exec_simd_fp(Arm64Cpu *c, uint32_t insn);
 
 /*

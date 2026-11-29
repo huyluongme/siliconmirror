@@ -34,24 +34,10 @@
 #include "cpu/arm64/internal.h"
 #include "util/bits.h"
 
-/* A load or store of one general-purpose register. */
-typedef struct RegisterAccess {
-	unsigned size; /* bytes accessed: 1, 2, 4 or 8 */
-	bool store;
-	bool signed_load; /* sign-extend the data instead of zero-extending */
-	unsigned regsize; /* bits written to Rt by a load: 32 or 64 */
-	bool prefetch;    /* PRFM or PRFUM */
-} RegisterAccess;
-
-/*
- * Decode size (bits 31:30) and opc (bits 23:22) of the load/store
- * register classes, from their tables in C4.1, for VR = 0. Returns false
- * for UNALLOCATED combinations.
- */
-static bool decode_register_access(unsigned size, unsigned opc,
-                                   RegisterAccess *access)
+bool arm64_decode_register_access(unsigned size, unsigned opc,
+                                  Arm64RegisterAccess *access)
 {
-	*access = (RegisterAccess){.size = 1u << size, .regsize = 32};
+	*access = (Arm64RegisterAccess){.size = 1u << size, .regsize = 32};
 
 	switch (opc) {
 	case 0: /* STRB, STRH, STR */
@@ -74,7 +60,7 @@ static bool decode_register_access(unsigned size, unsigned opc,
 }
 
 /* The value a load writes to its register, from the data it read. */
-static uint64_t loaded_value(const RegisterAccess *access, uint64_t data)
+static uint64_t loaded_value(const Arm64RegisterAccess *access, uint64_t data)
 {
 	if (access->signed_load)
 		data = sign_extend64(data, access->size * 8);
@@ -134,15 +120,15 @@ static Arm64Exec load_store_register(Arm64Cpu *c, uint32_t insn,
                                      uint64_t offset, bool wback,
                                      bool postindex, bool unprivileged)
 {
-	RegisterAccess access;
+	Arm64RegisterAccess access;
 	unsigned n = field32(insn, 9, 5);
 	unsigned t = field32(insn, 4, 0);
 	Arm64Exec result;
 
 	if (bit32(insn, 26)) /* VR = 1: SIMD&FP registers */
 		return load_store_simd(c, insn, offset, wback, postindex);
-	if (!decode_register_access(field32(insn, 31, 30), field32(insn, 23, 22),
-	                            &access))
+	if (!arm64_decode_register_access(field32(insn, 31, 30),
+	                                  field32(insn, 23, 22), &access))
 		return ARM64_EXEC_UNDEFINED;
 	if (access.prefetch) {
 		/* Only the unsigned offset and unscaled classes have them. */
@@ -188,7 +174,7 @@ static Arm64Exec load_literal(Arm64Cpu *c, uint32_t insn)
 	unsigned opc = field32(insn, 31, 30);
 	unsigned t = field32(insn, 4, 0);
 	uint64_t address = c->pc + sign_extend64(field32(insn, 23, 5) << 2, 21);
-	RegisterAccess access = {.size = 4, .regsize = 32};
+	Arm64RegisterAccess access = {.size = 4, .regsize = 32};
 	uint64_t data;
 
 	if (bit32(insn, 26)) { /* LDR (literal, SIMD&FP), C7.2.231 */
@@ -341,7 +327,7 @@ static Arm64Exec load_store_pair(Arm64Cpu *c, uint32_t insn, bool wback,
 
 	/* Rt goes to the lower address. */
 	if (load) {
-		RegisterAccess access = {
+		Arm64RegisterAccess access = {
 			.size = size,
 			.signed_load = opc == 1, /* LDPSW */
 			.regsize = opc == 0 ? 32 : 64,
