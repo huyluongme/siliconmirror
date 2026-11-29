@@ -188,16 +188,24 @@ static bool same_core(const Arm64Cpu *a, const Arm64Cpu *b)
 	       a->sys.spsr[3] == b->sys.spsr[3] && a->sys.far[3] == b->sys.far[3];
 }
 
-/* Whether both sides look the same; prints what differs once. */
-static bool same(const Pair *p, int line)
+/* Whether both sides look the same. */
+static bool alike(const Pair *p)
 {
 	const Machine *a = p->interp.m, *b = p->jit.m;
 	bool cores = true;
 
 	for (unsigned i = 0; i < p->cores; i++)
 		cores = cores && same_core(p->interp.c[i], p->jit.c[i]);
-	if (cores && a->insns == b->insns && machine_now(a) == machine_now(b) &&
-	    a->stop == b->stop && strcmp(a->stop_message, b->stop_message) == 0)
+	return cores && a->insns == b->insns && machine_now(a) == machine_now(b) &&
+	       a->stop == b->stop && strcmp(a->stop_message, b->stop_message) == 0;
+}
+
+/* Whether both sides look the same; prints what differs once. */
+static bool same(const Pair *p, int line)
+{
+	const Machine *a = p->interp.m, *b = p->jit.m;
+
+	if (alike(p))
 		return true;
 	fprintf(stderr,
 	        "line %d: the JIT differs: pc 0x%" PRIx64 " / 0x%" PRIx64
@@ -247,7 +255,7 @@ static MachineStop run_turns(Pair *p, const uint64_t *turns, size_t n, int line)
 /* The block at va (= pa) that the JIT made at EL3, NULL if none. */
 static const JitBlock *block(const Pair *p, uint64_t va)
 {
-	return jit_cache_find(p->jit.jit, va, va, 3);
+	return jit_cache_find(p->jit.jit, va, va, ARM64_JIT_FLAGS(3, 1));
 }
 
 /*
@@ -552,8 +560,10 @@ static void test_key(void)
 	CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
 	CHECK_EQ(p.jit.c[0]->x[0], 4);
 	CHECK_EQ(p.jit.jit->translations, 2);
-	CHECK(jit_cache_find(p.jit.jit, CODE + 4, CODE + 4, 3) != NULL);
-	CHECK(jit_cache_find(p.jit.jit, CODE + 4, CODE + 4, 1) != NULL);
+	CHECK(jit_cache_find(p.jit.jit, CODE + 4, CODE + 4,
+	                     ARM64_JIT_FLAGS(3, 1)) != NULL);
+	CHECK(jit_cache_find(p.jit.jit, CODE + 4, CODE + 4,
+	                     ARM64_JIT_FLAGS(1, 1)) != NULL);
 	pair_free(&p);
 
 	/*
@@ -576,9 +586,10 @@ static void test_key(void)
 	CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
 	CHECK_EQ(p.jit.c[0]->x[0], 4);
 	CHECK_EQ(p.jit.jit->translations, 2);
-	CHECK(jit_cache_find(p.jit.jit, CODE + 4, CODE + 4, 3) != NULL);
-	CHECK(jit_cache_find(p.jit.jit, CODE + 4, 0x40000000 + CODE + 4, 3) !=
-	      NULL);
+	CHECK(jit_cache_find(p.jit.jit, CODE + 4, CODE + 4,
+	                     ARM64_JIT_FLAGS(3, 1)) != NULL);
+	CHECK(jit_cache_find(p.jit.jit, CODE + 4, 0x40000000 + CODE + 4,
+	                     ARM64_JIT_FLAGS(3, 1)) != NULL);
 	pair_free(&p);
 }
 
@@ -742,6 +753,497 @@ static void test_device_write(void)
 	pair_free(&p);
 }
 
+/*
+ * The differential test of the instructions that have code of their own
+ * (src/cpu/arm64/jit_insn.c): encodings of each class, random but for
+ * the bits that select the class, each one run from many random states
+ * on both sides. An instruction of the data processing classes is at
+ * CODE with B_SELF after it, a block of two that a turn of two runs; a
+ * branch is a block alone, run in a turn of one, so the target is never
+ * fetched. The states are at each Exception level and PSTATE.SP, with
+ * TCR_ELx.TBI set or clear (it decides the target of a branch), and
+ * hold values where carries, overflows and signs change.
+ */
+
+#define B_SELF 0x14000000      /* b . */
+#define LDR_W9_SELF 0x18000009 /* ldr w9, . */
+#define X10_PROBE 0xd2a2000a   /* movz x10, #0x1000, lsl #16 */
+#define LDR_X11_X10 0xf940014b /* ldr x11, [x10] */
+#define UDF 0x00000000         /* udf #0 */
+#define X12_CODE 0xd2a0010c    /* movz x12, #0x8, lsl #16: CODE */
+#define X12_TAG 0xf2ffe00c     /* movk x12, #0xff00, lsl #48 */
+#define BR_X12 0xd61f0180      /* br x12 */
+#define BLR_X12 0xd63f0180     /* blr x12 */
+
+/* The last word of CODE's page, B_SELF, run to fill the page cache. */
+#define WARM (CODE + 0xffc)
+
+/* Differences reported at most, so that a wrong translation cannot
+ * flood the output; the rest only count as failures. */
+#define MAX_REPORTS 10
+
+static unsigned reports;
+
+/* xorshift64 (Marsaglia, 2003) from a fixed seed: a failure repeats. */
+static uint64_t rng = 0x9e3779b97f4a7c15;
+
+static uint64_t rnd(void)
+{
+	rng ^= rng << 13;
+	rng ^= rng >> 7;
+	rng ^= rng << 17;
+	return rng;
+}
+
+static const uint64_t edges[] = {
+	0,          1,
+	2,          0x7f,
+	0x80,       0xff,
+	0x7fffffff, 0x80000000,
+	0xffffffff, 0x100000000,
+	0xfffffffe, 0xffffffff80000000,
+	INT64_MAX,  (uint64_t)INT64_MIN,
+	UINT64_MAX, UINT64_MAX - 1,
+};
+
+/* An edge half of the time, else random 32 or 64 bits. */
+static uint64_t value(void)
+{
+	uint64_t r = rnd();
+
+	if (r & 1)
+		return edges[(r >> 8) % ARRAY_SIZE(edges)];
+	return r & 2 ? rnd() : rnd() >> 32;
+}
+
+/* TBI of TCR_EL1 (TBI0 and TBI1), TCR_EL2 and TCR_EL3: bits 37, 38, 20. */
+#define TCR_TBI01 (UINT64_C(3) << 37)
+#define TCR_TBI (UINT64_C(1) << 20)
+
+/*
+ * Both cores in the same random state at CODE, at el with PSTATE.SP
+ * sp_sel, with ESR_ELx of el clear: registers, NZCV, TBI.
+ */
+static void random_state(Pair *p, unsigned el, bool sp_sel)
+{
+	uint64_t x[31], sp[4];
+	uint32_t nzcv = (uint32_t)(rnd() & 15) << 28;
+	uint64_t tbi = rnd();
+
+	for (unsigned i = 0; i < 31; i++)
+		x[i] = value();
+	for (unsigned i = 0; i < 4; i++)
+		sp[i] = value();
+	BOTH(p, s, {
+		Arm64Cpu *c = s->c[0];
+
+		memcpy(c->x, x, sizeof x);
+		memcpy(c->sp_el, sp, sizeof sp);
+		c->nzcv = nzcv;
+		c->el = el;
+		c->sp_sel = sp_sel;
+		c->il = false;
+		c->pc = CODE;
+		c->cpu.state = CPU_RUNNING;
+		c->sys.esr[el] = 0;
+		c->sys.tcr[1] = tbi & TCR_TBI01;
+		c->sys.tcr[2] = tbi & TCR_TBI;
+		c->sys.tcr[3] = (tbi >> 1) & TCR_TBI;
+	});
+}
+
+/* Run both sides for n instructions; they must stay alike. */
+static void run_both(Pair *p, uint64_t n, uint32_t insn, int line)
+{
+	MachineStop a = machine_run(p->interp.m, n);
+	MachineStop b = machine_run(p->jit.m, n);
+
+	if (a == MACHINE_STOP_LIMIT && b == MACHINE_STOP_LIMIT && alike(p))
+		return;
+	if (reports++ < MAX_REPORTS) {
+		fprintf(stderr, "line %d: instruction 0x%08" PRIx32 ", EL%u: ", line,
+		        insn, p->interp.c[0]->el);
+		for (unsigned i = 0; i < 31; i++)
+			if (p->interp.c[0]->x[i] != p->jit.c[0]->x[i])
+				fprintf(stderr, "x%u 0x%" PRIx64 " / 0x%" PRIx64 ", ", i,
+				        p->interp.c[0]->x[i], p->jit.c[0]->x[i]);
+		fprintf(stderr, "nzcv 0x%" PRIx32 " / 0x%" PRIx32 ", stop %d / %d\n",
+		        p->interp.c[0]->nzcv, p->jit.c[0]->nzcv, (int)a, (int)b);
+		if (!same(p, line))
+			return;
+	}
+	test_failures++;
+}
+
+/*
+ * Two machines of one core for the tests below, with each Exception
+ * level able to run code at CODE in AArch64. The vectors of EL1 and EL2
+ * are those of EL3: at 0, they would take the entry of the fetch page
+ * cache that CODE takes.
+ */
+static void diff_init(Pair *p)
+{
+	static const uint32_t code[] = {UDF, B_SELF};
+
+	PAIR_INIT(p, 1, code);
+	BOTH(p, s, put(s, WARM, &code[1], 1));
+	BOTH(p, s, {
+		s->c[0]->sys.hcr_el2 |= ARM64_HCR_RW;
+		s->c[0]->sys.scr_el3 |= ARM64_SCR_NS;
+		s->c[0]->sys.vbar[1] = VECTORS;
+		s->c[0]->sys.vbar[2] = VECTORS;
+	});
+}
+
+/*
+ * The fetch page cache holds the page of CODE for el: B_SELF at WARM,
+ * run by the interpreter, whose fetch fills it. Each Exception level
+ * takes the same entry of that cache.
+ */
+static void warm(Pair *p, unsigned el)
+{
+	random_state(p, el, rnd() & 1);
+	BOTH(p, s, s->c[0]->pc = WARM);
+	run_both(p, 1, B_SELF, __LINE__);
+}
+
+/* Whether insn is in the group of the branches, which end a block. */
+static bool ends_block(uint32_t insn)
+{
+	return (insn >> 26 & 7) == 5;
+}
+
+/* States for each instruction at each Exception level. */
+#define STATES 6
+
+/*
+ * Run insn, at CODE, from STATES random states at each Exception level.
+ * Returns whether the interpreter executed it at EL1 without an
+ * exception (which an UNDEFINED encoding raises).
+ */
+static bool check_insn(Pair *p, uint32_t insn)
+{
+	bool branch = ends_block(insn);
+	bool executed = false;
+
+	BOTH(p, s, put(s, CODE, &insn, 1));
+	jit_cache_flush(p->jit.jit); /* room for all the blocks below */
+	for (unsigned el = 0; el < 4; el++) {
+		warm(p, el);
+		for (unsigned k = 0; k < STATES; k++) {
+			random_state(p, el, k & 1);
+			run_both(p, branch ? 1 : 2, insn, __LINE__);
+			if (el == 1 && k == 0)
+				executed = p->interp.c[0]->sys.esr[1] == 0;
+		}
+	}
+	return executed;
+}
+
+/*
+ * Check that the block at CODE for el and sp_sel has code of its own for
+ * insn exactly when the interpreter executed it; B_SELF always has.
+ */
+static void check_native(const Pair *p, unsigned el, bool sp_sel, uint32_t insn,
+                         bool executed)
+{
+	unsigned want = (executed ? 1 : 0) + (ends_block(insn) ? 0 : 1);
+	const JitBlock *b =
+		jit_cache_find(p->jit.jit, CODE, CODE, ARM64_JIT_FLAGS(el, sp_sel));
+
+	if (b != NULL && b->native == want)
+		return;
+	if (reports++ < MAX_REPORTS)
+		fprintf(stderr,
+		        "instruction 0x%08" PRIx32 ": %d with code of their own, not "
+		        "%u\n",
+		        insn, b != NULL ? (int)b->native : -1, want);
+	test_failures++;
+}
+
+/*
+ * A class of encodings: the bits of mask are those of value. In a class
+ * that jit_insn.c covers, exactly the encodings that the interpreter
+ * executes have code of their own; the others are the interpreter's.
+ */
+typedef struct InsnClass {
+	const char *name;
+	uint32_t mask, value;
+	bool regs;    /* 4:0, 9:5 and 20:16 are registers: often make them 31 */
+	bool covered; /* by jit_insn.c */
+} InsnClass;
+
+/* The first five are data processing classes that jit_insn.c covers. */
+static const InsnClass classes[] = {
+	{"ADR, ADRP", 0x1f000000, 0x10000000, true, true},
+	{"ADD, SUB (immediate)", 0x1f800000, 0x11000000, true, true},
+	{"MOVN, MOVZ, MOVK", 0x1f800000, 0x12800000, true, true},
+	{"logical (shifted register)", 0x1f000000, 0x0a000000, true, true},
+	{"ADD, SUB (shifted register)", 0x1f200000, 0x0b000000, true, true},
+	{"B, BL", 0x7c000000, 0x14000000, false, true},
+	{"CBZ, CBNZ", 0x7e000000, 0x34000000, false, true},
+	{"TBZ, TBNZ", 0x7e000000, 0x36000000, false, true},
+	{"B.cond", 0xff000000, 0x54000000, false, true},
+	/* B.cond, and UNDEFINED where bits 25:24 are not 00. */
+	{"B.cond and the rest of 010101", 0xfc000000, 0x54000000, false, true},
+	/* Compare and branch of FEAT_CMPBR, UNDEFINED. */
+	{"x11101", 0x7c000000, 0x74000000, false, true},
+	/* BR, BLR, RET and opc 3, UNDEFINED; any Rn. */
+	{"BR, BLR, RET", 0xff9ffc1f, 0xd61f0000, false, true},
+	/* The interpreter's, each one. */
+	{"ADD, SUB (immediate, with tags), MIN, MAX (immediate)", 0x1f800000,
+     0x11800000, true, false},
+	{"logical (immediate)", 0x1f800000, 0x12000000, true, false},
+	{"bitfield, EXTR", 0x1f000000, 0x13000000, true, false},
+	{"ADD, SUB (extended register)", 0x1f200000, 0x0b200000, true, false},
+	{"data processing (register), op1 = 1", 0x1f000000, 0x1a000000, true,
+     false},
+	{"data processing (register), op1 = 1, op2 = 1xxx", 0x1f000000, 0x1b000000,
+     true, false},
+};
+
+/* A random encoding of class k. */
+static uint32_t encoding(unsigned k)
+{
+	const InsnClass *cl = &classes[k];
+	uint32_t insn = ((uint32_t)rnd() & ~cl->mask) | cl->value;
+
+	if (cl->regs) {
+		uint64_t r = rnd();
+
+		for (unsigned i = 0; i < 3; i++) {
+			static const unsigned at[3] = {0, 5, 16};
+
+			if (((r >> (2 * i)) & 3) == 0)
+				insn |= 31u << at[i];
+		}
+	}
+	return insn;
+}
+
+/* Encodings of each class. */
+#define ENCODINGS 160
+
+static void test_insns(void)
+{
+	Pair p;
+
+	diff_init(&p);
+	for (unsigned k = 0; k < ARRAY_SIZE(classes); k++) {
+		int failures = test_failures;
+
+		for (unsigned i = 0; i < ENCODINGS; i++) {
+			uint32_t insn = encoding(k);
+			bool executed = check_insn(&p, insn);
+
+			executed = executed && classes[k].covered;
+			check_native(&p, 1, false, insn, executed);
+			check_native(&p, 1, true, insn, executed);
+		}
+		if (test_failures != failures)
+			fprintf(stderr, "class %s: %d failures\n", classes[k].name,
+			        test_failures - failures);
+	}
+	pair_free(&p);
+}
+
+/*
+ * BR, BLR and RET with each other field wrong, which makes them
+ * UNDEFINED, ERET with Rn not 31, and the fields of BR X1 in the
+ * exception generating instructions and in op0 x11 (FEAT_CMPBR). The
+ * interpreter executes none of them without an exception, so none has
+ * code of its own.
+ */
+static void test_branch_fields(void)
+{
+	static const uint32_t insns[] = {
+		0xd61f0020, /* br x1 */
+		0xd61e0020, /* op2 11110 */
+		0xd61f0420, /* op3 000001 */
+		0xd61f8020, /* op3 100000 */
+		0xd61f0021, /* op4 00001 */
+		0xd61f0030, /* op4 10000 */
+		0xd67f0020, /* opc 3 */
+		0xd69f0020, /* eret with Rn 1 */
+		0xd6bf03e0, /* opc 5: DRPS */
+		0xd71f0820, /* opc 8: BRAA, FEAT_PAuth */
+		0xd71f0020, /* opc 8 with op3 000000 */
+		0xd41f0000, /* exception generation, opc 000 LL 00 */
+		0xd43f0000, /* brk #0xf800 */
+		0x761f0020, /* op0 011 */
+		0xf61f0020, /* op0 111 */
+	};
+	Pair p;
+
+	diff_init(&p);
+	for (unsigned i = 0; i < ARRAY_SIZE(insns); i++) {
+		bool executed = check_insn(&p, insns[i]);
+
+		CHECK_EQ(executed, i == 0);
+		check_native(&p, 1, false, insns[i], executed);
+		check_native(&p, 1, true, insns[i], executed);
+	}
+	pair_free(&p);
+}
+
+/*
+ * Branches at LOW to targets below 0, whose top byte is 0xff: a tag at
+ * EL2 and EL3, where TBI clears it, so they are the interpreter's there;
+ * at EL0 and EL1, where TBI copies bit 55 into it, they have code of
+ * their own.
+ */
+#define LOW 0x1000
+
+static void test_wrapping(void)
+{
+	static const uint32_t insns[] = {
+		0x17fffbff, /* b .-0x1004 */
+		0x97fffbff, /* bl .-0x1004 */
+		0xb4ff7fe0, /* cbz x0, .-0x1004 */
+		0xb5ff7fe0, /* cbnz x0, .-0x1004 */
+		0x36ff7fe0, /* tbz w0, #31, .-0x1004 */
+		0x37ff7fe0, /* tbnz w0, #31, .-0x1004 */
+		0x54ff7fe0, /* b.eq .-0x1004 */
+		0x54ff7fe1, /* b.ne .-0x1004 */
+	};
+	static const uint32_t warm_code[] = {B_SELF};
+	Pair p;
+
+	diff_init(&p);
+	BOTH(&p, s, put(s, LOW + 4, warm_code, 1));
+	for (unsigned i = 0; i < ARRAY_SIZE(insns); i++) {
+		BOTH(&p, s, put(s, LOW, &insns[i], 1));
+		for (unsigned el = 0; el < 4; el++) {
+			random_state(&p, el, true);
+			BOTH(&p, s, s->c[0]->pc = LOW + 4);
+			run_both(&p, 1, B_SELF, __LINE__);
+			for (unsigned k = 0; k < 8; k++) {
+				random_state(&p, el, true);
+				BOTH(&p, s, s->c[0]->pc = LOW);
+				run_both(&p, 1, insns[i], __LINE__);
+			}
+
+			const JitBlock *b =
+				jit_cache_find(p.jit.jit, LOW, LOW, ARM64_JIT_FLAGS(el, true));
+
+			CHECK(b != NULL && b->native == (el < 2));
+		}
+	}
+	pair_free(&p);
+}
+
+/*
+ * The flags of the instructions that set them, for each pair of edges
+ * in X1 and X2, at EL3.
+ */
+static void test_flags(void)
+{
+	static const uint32_t insns[] = {
+		0xab020020, /* adds x0, x1, x2 */
+		0x2b020020, /* adds w0, w1, w2 */
+		0xeb020020, /* subs x0, x1, x2 */
+		0x6b020020, /* subs w0, w1, w2 */
+		0xea020020, /* ands x0, x1, x2 */
+		0x6a020020, /* ands w0, w1, w2 */
+		0x6ae20c20, /* bics w0, w1, w2, ror #3 */
+		0xab02003f, /* cmn x1, x2 */
+		0x6b827c3f, /* cmp w1, w2, asr #31 */
+		0xb1000420, /* adds x0, x1, #1 */
+		0x713ffc20, /* subs w0, w1, #0xfff */
+		0xeb0203e0, /* negs x0, x2 */
+	};
+	Pair p;
+
+	diff_init(&p);
+	for (unsigned i = 0; i < ARRAY_SIZE(insns); i++) {
+		BOTH(&p, s, put(s, CODE, &insns[i], 1));
+		warm(&p, 3);
+		for (unsigned a = 0; a < ARRAY_SIZE(edges); a++)
+			for (unsigned b = 0; b < ARRAY_SIZE(edges); b++) {
+				random_state(&p, 3, true);
+				BOTH(&p, s, s->c[0]->x[1] = edges[a]);
+				BOTH(&p, s, s->c[0]->x[2] = edges[b]);
+				run_both(&p, 2, insns[i], __LINE__);
+			}
+		check_native(&p, 3, true, insns[i], true);
+	}
+	pair_free(&p);
+}
+
+/* B.cond for each condition and each value of NZCV, at EL3. */
+static void test_conditions(void)
+{
+	Pair p;
+
+	diff_init(&p);
+	for (uint32_t cond = 0; cond < 16; cond++) {
+		uint32_t insn = 0x54000800 | cond; /* b.<cond> .+0x100 */
+
+		BOTH(&p, s, put(s, CODE, &insn, 1));
+		warm(&p, 3);
+		for (uint32_t nzcv = 0; nzcv < 16; nzcv++) {
+			random_state(&p, 3, true);
+			BOTH(&p, s, s->c[0]->nzcv = nzcv << 28);
+			run_both(&p, 1, insn, __LINE__);
+		}
+		check_native(&p, 3, true, insn, true);
+	}
+	pair_free(&p);
+}
+
+/*
+ * Blocks of random instructions with code of their own, mixed with
+ * instructions for the interpreter: a load from the code, a load of the
+ * virtual time from the probe (which counts the instructions before
+ * it), an UNDEFINED encoding (whose exception returns after it); then
+ * B_SELF, or a BR or BLR to CODE with a tag, 0xff, that TCR_EL3.TBI
+ * removes, after the calls of the interpreter that the block may have
+ * made. Run at EL3 in turns of the block's length and in small turns.
+ */
+static void test_blocks(void)
+{
+	static const uint64_t turns[] = {0, 1, 2, 3, 5, 7};
+	Pair p;
+
+	diff_init(&p);
+	for (unsigned t = 0; t < 300; t++) {
+		uint32_t code[21];
+		unsigned n = 0, len = 2 + (unsigned)(rnd() % 16);
+
+		while (n + 1 < len) {
+			switch (rnd() % 8) {
+			case 0:
+				code[n++] = LDR_W9_SELF;
+				break;
+			case 1:
+				code[n++] = UDF;
+				break;
+			case 2:
+				code[n++] = X10_PROBE;
+				code[n++] = LDR_X11_X10;
+				break;
+			default:
+				code[n++] = encoding((unsigned)(rnd() % 5));
+				break;
+			}
+		}
+		if (rnd() % 3 == 0) {
+			code[n++] = B_SELF;
+		} else {
+			code[n++] = X12_CODE;
+			code[n++] = X12_TAG;
+			code[n++] = rnd() & 1 ? BR_X12 : BLR_X12;
+		}
+		BOTH(&p, s, put(s, CODE, code, n));
+		warm(&p, 3);
+		random_state(&p, 3, rnd() & 1);
+		BOTH(&p, s, s->c[0]->sys.tcr[3] = TCR_TBI);
+		for (unsigned i = 0; i < ARRAY_SIZE(turns); i++)
+			run_both(&p, turns[i] != 0 ? turns[i] : n, code[0], __LINE__);
+	}
+	pair_free(&p);
+}
+
 int main(void)
 {
 	alarm(60); /* a mutant may loop in translated code */
@@ -758,6 +1260,12 @@ int main(void)
 	RUN_TEST(test_patch_own);
 	RUN_TEST(test_patch_other_core);
 	RUN_TEST(test_device_write);
+	RUN_TEST(test_insns);
+	RUN_TEST(test_branch_fields);
+	RUN_TEST(test_wrapping);
+	RUN_TEST(test_flags);
+	RUN_TEST(test_conditions);
+	RUN_TEST(test_blocks);
 	return test_summary();
 }
 

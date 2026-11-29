@@ -44,10 +44,11 @@
 typedef void JitCode(void *cpu);
 
 typedef struct JitBlock {
-	uint64_t pa;    /* physical address of the first instruction */
-	uint64_t va;    /* its virtual address */
-	uint32_t flags; /* what else the code depends on */
-	uint32_t count; /* guest instructions in the block */
+	uint64_t pa;     /* physical address of the first instruction */
+	uint64_t va;     /* its virtual address */
+	uint32_t flags;  /* what else the code depends on */
+	uint32_t count;  /* guest instructions in the block */
+	uint32_t native; /* of them, those with code of their own (tests) */
 	JitCode *code;
 	struct JitBlock *next;      /* the next block in the same hash bucket */
 	struct JitBlock *page_next; /* the next block of the same page */

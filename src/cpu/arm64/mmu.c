@@ -182,6 +182,11 @@ uint64_t arm64_branch_addr(const Arm64Cpu *c, uint64_t target)
 	return tbi(c, regime, target) ? untag(regime, target) : target;
 }
 
+bool arm64_branch_addr_fixed(unsigned el, uint64_t target)
+{
+	return untag(regime_of(el), target) == target;
+}
+
 void arm64_tlb_flush(Arm64Cpu *c)
 {
 	memset(c->tlb, 0, sizeof(c->tlb));

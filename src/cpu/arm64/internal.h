@@ -192,11 +192,14 @@ static inline uint64_t add_with_carry(unsigned datasize, uint64_t x, uint64_t y,
 	return result;
 }
 
-/* ConditionHolds() from J1.4.3.363: whether cond holds for PSTATE.NZCV. */
-static inline bool condition_holds(const Arm64Cpu *c, unsigned cond)
+/*
+ * ConditionHolds() from J1.4.3.363: whether cond holds for the flags
+ * nzcv, in their positions in the NZCV register.
+ */
+static inline bool nzcv_holds(uint32_t nzcv, unsigned cond)
 {
-	bool n = c->nzcv & ARM64_NZCV_N, z = c->nzcv & ARM64_NZCV_Z;
-	bool cf = c->nzcv & ARM64_NZCV_C, v = c->nzcv & ARM64_NZCV_V;
+	bool n = nzcv & ARM64_NZCV_N, z = nzcv & ARM64_NZCV_Z;
+	bool cf = nzcv & ARM64_NZCV_C, v = nzcv & ARM64_NZCV_V;
 	bool result;
 
 	switch (cond >> 1) {
@@ -225,6 +228,12 @@ static inline bool condition_holds(const Arm64Cpu *c, unsigned cond)
 		return true; /* 1111 is also always true */
 	}
 	return (cond & 1) ? !result : result;
+}
+
+/* Whether cond holds for PSTATE.NZCV. */
+static inline bool condition_holds(const Arm64Cpu *c, unsigned cond)
+{
+	return nzcv_holds(c->nzcv, cond);
 }
 
 /* Instruction groups of the top-level A64 encoding table, C4.1. */
@@ -571,7 +580,9 @@ typedef struct Arm64Translation {
  * AT instruction for el, which sets PAR_EL1. arm64_tlb_flush() empties
  * the TLB. arm64_branch_addr() is AArch64_BranchAddr() (J1.4.3.221): the
  * address that a branch to target goes to, without its tag when TBI
- * applies.
+ * applies. arm64_branch_addr_fixed() says whether that address is target
+ * at el whatever TCR_ELx.TBI is: whether the top byte of target already
+ * holds what removing a tag would write there.
  */
 Arm64Exec arm64_translate(Arm64Cpu *c, uint64_t va, Arm64Access access,
                           unsigned el, bool aligned, Arm64Translation *t);
@@ -607,6 +618,7 @@ static inline const Arm64Page *arm64_page_find(const Arm64Cpu *c, unsigned kind,
 uint8_t *arm64_page_fill(Arm64Cpu *c, unsigned kind, uint64_t va, unsigned el,
                          uint64_t pa, uint8_t attr);
 uint64_t arm64_branch_addr(const Arm64Cpu *c, uint64_t target);
+bool arm64_branch_addr_fixed(unsigned el, uint64_t target);
 
 /*
  * From cpu.c: empty the TLB of every AArch64 PE of the machine, for a

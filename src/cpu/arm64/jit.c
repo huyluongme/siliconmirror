@@ -11,18 +11,24 @@
  * same 4KB page, at most BLOCK_MAX of them. It ends after an instruction
  * of the group "Branches, Exception Generating and System instructions"
  * of C4.1: they may change the PC, PSTATE, the translation regime or the
- * interrupt masks. Phase 3a translates each instruction into a call of
- * block_step(), the interpreter's step without its fetch, with the word
- * that the block read from RAM; later phases translate instructions into
- * code of their own.
+ * interrupt masks. An instruction that jit_insn.c translates has code of
+ * its own (phase 3b: integer data processing and branches); each other
+ * one is a call of block_step(), the interpreter's step without its
+ * fetch, with the word that the block read from RAM.
+ *
+ * The code of the block may take as fixed what the cache keeps it for
+ * (ARM64_JIT_FLAGS()): the Exception level and PSTATE.SP, so which
+ * stack pointer register 31 means. Code of its own leaves the PC and
+ * the count of instructions behind; the block stores and counts them
+ * before it calls the interpreter, and at its end.
  *
  * A block is found through the fetch page cache (ARM64_PAGE_FETCH), which
  * holds what the interpreter's fetch translated and checked: the page is
  * RAM, and the instruction fetch is permitted at the Exception level.
  * When the PC's page is not there, the interpreter steps the instruction,
  * and its fetch fills the page cache. A block is kept for the physical
- * address, the virtual address and the Exception level of its first
- * instruction.
+ * address and the virtual address of its first instruction, the
+ * Exception level and PSTATE.SP.
  *
  * Code written to RAM is seen as the interpreter sees it, at the next
  * instruction. The cache watches each page that it holds blocks of, and
@@ -39,7 +45,9 @@
  *  - a block runs only when the turn has room for all its instructions,
  *    else the interpreter steps them one by one;
  *  - each instruction counts in Cpu.executed as it ends, as in the
- *    interpreter's loop, so machine_now() is the same inside a block;
+ *    interpreter's loop, so machine_now() is the same inside a block
+ *    wherever something can read it: code of its own, which cannot,
+ *    counts in a sum before the next call of the interpreter;
  *  - the interpreter looks for an interrupt to take before each
  *    instruction, the JIT before each block. Whether an interrupt is
  *    taken depends on the core's interrupt inputs, HCR_EL2, SCR_EL3,
@@ -57,8 +65,8 @@
  * Intel SDM, without reading any other project's source.
  */
 
+#include "cpu/arm64/jit.h"
 #include "core/machine.h"
-#include "cpu/arm64/internal.h"
 #include "cpu/jit/cache.h"
 #include "cpu/jit/x64.h"
 #include "util/byteorder.h"
@@ -97,37 +105,85 @@ static int block_step(Arm64Cpu *c, uint32_t insn)
 	       c->cpu.machine->stop == MACHINE_STOP_NONE;
 }
 
+/* What the code of a block for c depends on besides its addresses. */
+static uint32_t block_flags(const Arm64Cpu *c)
+{
+	return ARM64_JIT_FLAGS(c->el, c->sp_sel);
+}
+
 /*
- * The code of a block of count instructions, a function of the System V
- * AMD64 ABI that takes the core: for each instruction, block_step(core,
- * insn), and a return when it gives 0. RBX holds the core and R12
- * block_step(), callee-saved (ABI 3.2.1); three pushes after the return
- * address leave RSP at a multiple of 16 for the calls (3.2.2).
+ * Before a call of the interpreter and at the end of a block: store the
+ * PC, pc, when an instruction with code of its own left it behind, and
+ * count the pending instructions that ended since the last time.
  */
-static void emit_block(X64Emitter *e, const uint32_t *insns, unsigned count)
+static void sync(X64Emitter *e, uint64_t pc, bool *pc_behind, unsigned *pending)
+{
+	if (*pc_behind) {
+		x64_mov_ri(e, X64_RAX, pc);
+		x64_store(e, X64_64, X64_RBX, ARM64_JIT_OFF(pc), X64_RAX);
+		*pc_behind = false;
+	}
+	if (*pending != 0) {
+		x64_alu_mi(e, X64_ADD, X64_64, X64_RBX, ARM64_JIT_OFF(cpu.executed),
+		           (int32_t)*pending);
+		*pending = 0;
+	}
+}
+
+/*
+ * The code of a block of count instructions at the PC of c, a function of
+ * the System V AMD64 ABI that takes the core: for each instruction, the
+ * code of its own that jit_insn.c gives, else block_step(core, insn) and
+ * a return when it gives 0. RBX holds the core and R12 block_step(),
+ * callee-saved (ABI 3.2.1); three pushes after the return address leave
+ * RSP at a multiple of 16 for the calls (3.2.2). Returns how many
+ * instructions have code of their own.
+ */
+static unsigned emit_block(X64Emitter *e, const Arm64Cpu *c,
+                           const uint32_t *insns, unsigned count)
 {
 	X64Label exits[BLOCK_MAX];
+	unsigned num_exits = 0, native = 0, pending = 0;
+	bool pc_behind = false;
+	/*
+	 * The stack pointer, as current_sp() selects it. Only a branch sets
+	 * pc_set, and a branch ends the block.
+	 */
+	Arm64Jit j = {.e = e,
+	              .el = c->el,
+	              .sp = ARM64_JIT_OFF(sp_el) +
+	                    8 * (int32_t)(c->sp_sel ? c->el : 0),
+	              .pc = c->pc};
 
 	x64_push(e, X64_RBX);
 	x64_push(e, X64_R12);
 	x64_push(e, X64_R13);
 	x64_mov_rr(e, X64_64, X64_RBX, X64_RDI);
 	x64_mov_ri(e, X64_R12, (uintptr_t)block_step);
-	for (unsigned i = 0; i < count; i++) {
+	for (unsigned i = 0; i < count; i++, j.pc += 4) {
+		if (arm64_jit_insn(&j, insns[i])) {
+			native++;
+			pending++;
+			pc_behind = !j.pc_set;
+			continue;
+		}
+		sync(e, j.pc, &pc_behind, &pending);
 		x64_mov_rr(e, X64_64, X64_RDI, X64_RBX);
 		x64_mov_ri(e, X64_RSI, insns[i]);
 		x64_call_r(e, X64_R12);
 		if (i + 1 < count) {
 			x64_test_rr(e, X64_32, X64_RAX, X64_RAX);
-			exits[i] = x64_jcc(e, X64_E);
+			exits[num_exits++] = x64_jcc(e, X64_E);
 		}
 	}
-	for (unsigned i = 0; i + 1 < count; i++)
+	sync(e, j.pc, &pc_behind, &pending);
+	for (unsigned i = 0; i < num_exits; i++)
 		x64_bind(e, exits[i]);
 	x64_pop(e, X64_R13);
 	x64_pop(e, X64_R12);
 	x64_pop(e, X64_RBX);
 	x64_ret(e);
+	return native;
 }
 
 /* Add the block of count instructions at the PC, at pa; NULL if full. */
@@ -136,10 +192,15 @@ static const JitBlock *add_block(Arm64Cpu *c, JitCache *cache,
                                  uint64_t pa)
 {
 	X64Emitter e;
+	unsigned native;
+	JitBlock *b;
 
 	jit_cache_begin(cache, &e);
-	emit_block(&e, insns, count);
-	return jit_cache_add(cache, &e, pa, c->pc, c->el, count);
+	native = emit_block(&e, c, insns, count);
+	b = jit_cache_add(cache, &e, pa, c->pc, block_flags(c), count);
+	if (b != NULL)
+		b->native = native;
+	return b;
 }
 
 /*
@@ -186,7 +247,7 @@ static const JitBlock *find_block(Arm64Cpu *c, JitCache *cache)
 	if (page == NULL)
 		return NULL;
 	pa = page->pa | (c->pc & 0xfff);
-	b = jit_cache_find(cache, pa, c->pc, c->el);
+	b = jit_cache_find(cache, pa, c->pc, block_flags(c));
 	return b != NULL ? b : translate(c, cache, page->host, pa);
 }
 

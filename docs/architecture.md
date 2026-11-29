@@ -256,18 +256,29 @@ code. Its guest-independent parts live in `src/cpu/jit/`:
   drops the page's blocks. The page is watched again when a block of it
   is translated again.
 
-The AArch64 side is `src/cpu/arm64/jit.c`, which `-jit on` turns on
-(`Arm64Config.jit`; off by default):
+The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
+`-jit on` turns on (`Arm64Config.jit`; off by default):
 
 - A block starts at the PC and holds the instructions after it in the
   same 4 KB page of RAM, at most 64: it ends after a branch, an
   exception-generating or a System instruction. It is found through the
   fetch page cache, so with the interpreter's translation and permission
   checks; on a miss the interpreter steps the instruction and its fetch
-  fills that cache. The cache key is (PA, VA, Exception level).
-- Phase 3a translates each instruction into a call of the interpreter's
-  step without its fetch (`arm64_step_insn()`); later phases give the
-  instructions code of their own.
+  fills that cache. The cache key is (PA, VA, Exception level,
+  PSTATE.SP), so the code may take the stack pointer as fixed.
+- `jit_insn.c` gives an instruction x86-64 code of its own when it
+  covers it (phase 3b: integer data processing and branches, so far),
+  decoded as the interpreter decodes it; every other instruction, and
+  every UNDEFINED encoding, is a call of the interpreter's step without
+  its fetch (`arm64_step_insn()`). The guest's registers stay in
+  `Arm64Cpu`: each instruction loads its operands and stores its
+  results. The x86 flags of ADD, SUB and AND give N, Z, C and V (C
+  inverted after a subtraction); a condition is a 16-bit mask that the
+  interpreter's `nzcv_holds()` gives, indexed by NZCV. The code leaves
+  the PC and the count of instructions behind and the block catches up
+  before each call of the interpreter and at its end. A branch to an
+  address of its own has code of its own only when TBI could not change
+  its target; a branch to a register calls `arm64_branch_addr()`.
 - Virtual time stays exact: a block runs only when the turn has room for
   all of it (else the interpreter steps), each instruction counts in
   `Cpu.executed` as it ends, interrupts are looked for before each
@@ -333,6 +344,10 @@ The AArch64 side is `src/cpu/arm64/jit.c`, which `-jit on` turns on
   the two logs are the same byte for byte: on the virtual clock, a
   difference in what the guest ran shows in the times Linux prints.
   `tests/unit/test_arm64_jit.c` runs code on two machines, one in each
-  mode, and compares them turn by turn. The unit tests of single
-  instructions run one instruction a turn, which never holds a whole
-  block, so they test the interpreter alone.
+  mode, and compares them turn by turn; for each class of instructions
+  that `jit_insn.c` covers, it runs random encodings from random states
+  at each Exception level, both PSTATE.SP and TBI values, and checks
+  that exactly the encodings that the interpreter executes got code of
+  their own. The unit tests of single instructions run one instruction
+  a turn, which never holds a whole block, so they test the interpreter
+  alone.

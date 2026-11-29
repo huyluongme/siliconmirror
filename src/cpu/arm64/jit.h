@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 Huy Luong Duc */
+
+#ifndef SMIRROR_CPU_ARM64_JIT_H
+#define SMIRROR_CPU_ARM64_JIT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cpu/arm64/internal.h"
+#include "cpu/jit/x64.h"
+
+/*
+ * What jit.c, which makes blocks, and jit_insn.c, which gives single
+ * instructions code of their own, share (docs/architecture.md, "The
+ * JIT").
+ *
+ * The code of a block runs with RBX holding the core. Between two calls
+ * the code of an instruction may use RAX, RCX, RDX, RSI, RDI and R8 to
+ * R11 as it likes; it keeps RBX, R12 and the stack. The guest's
+ * registers stay in Arm64Cpu: an instruction reads its operands from
+ * there and writes its results back.
+ *
+ * Arm64Cpu.pc and Cpu.executed are written only where they are read: an
+ * instruction with code of its own leaves them to the block, which
+ * stores the PC and counts the instructions before it calls the
+ * interpreter and at its end. A branch stores the PC it goes to itself.
+ */
+
+/* A field of Arm64Cpu, as a displacement from RBX. */
+#define ARM64_JIT_OFF(field) ((int32_t)offsetof(Arm64Cpu, field))
+
+/* The translation of one block, as it goes. */
+typedef struct Arm64Jit {
+	X64Emitter *e;
+	/*
+	 * What the code of the block may take as fixed: the cache keeps a
+	 * block for its Exception level and PSTATE.SP, so the stack pointer
+	 * is always the same one.
+	 */
+	unsigned el;
+	int32_t sp;  /* the stack pointer's displacement from RBX */
+	uint64_t pc; /* the address of the instruction being translated */
+	bool pc_set; /* a branch stored the PC; false before */
+} Arm64Jit;
+
+/*
+ * From jit_insn.c: write the code of insn, the instruction at j->pc,
+ * after which the block has nothing to do but count it; the code of a
+ * branch also stores the PC, and sets j->pc_set. Returns false, having
+ * written nothing, when the interpreter has to execute insn: an
+ * instruction that jit_insn.c does not translate, or an encoding that is
+ * UNDEFINED.
+ */
+bool arm64_jit_insn(Arm64Jit *j, uint32_t insn);
+
+#endif /* SMIRROR_CPU_ARM64_JIT_H */

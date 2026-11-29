@@ -248,10 +248,14 @@ typedef struct Arm64Config {
 	/*
 	 * The JIT's cache of translated code (src/cpu/jit/cache.h), shared by
 	 * the cores of a machine, which must stay valid while the core runs.
-	 * NULL runs the interpreter alone.
+	 * NULL runs the interpreter alone. The flags of a block are
+	 * ARM64_JIT_FLAGS() of the core it was translated for.
 	 */
 	struct JitCache *jit;
 } Arm64Config;
+
+/* The Exception level and PSTATE.SP, which the code of a block assumes. */
+#define ARM64_JIT_FLAGS(el, sp_sel) ((uint32_t)(el) | (uint32_t)(sp_sel) << 2)
 
 /*
  * The timers of the Generic Timer of an Armv8.0 PE with EL3 and EL2,
