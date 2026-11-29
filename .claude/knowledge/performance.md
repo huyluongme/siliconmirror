@@ -245,3 +245,39 @@ block is kept, could not change its target; BR/BLR/RET call
   Measured (bench.sh, release, best of 3, off -> on): loop 2.30 ->
   0.68 s (296 M instructions/s), U-Boot -clock virtual 38.6 -> 32.0 s
   (3a.4: 47.1), -clock host 2.99 -> 2.86 s.
+- 3b.2 done (2026-11-29): x64.c gained shifts by CL, NEG, MUL, IMUL
+  (one and two operands), DIV, IDIV, CDQ/CQO, CMOVcc, BSR, BSWAP (36
+  encodings checked with GNU as, 142 in all). jit_insn.c covers every
+  integer instruction of Armv8.0 in the two data processing groups but
+  CRC32/CRC32C. Choices: bitfield moves are two shifts (left to put bit
+  imms at the top, right, SAR for SBFM, to the field's place), BFM adds
+  a mask of the same shifts of all ones; extended registers are two
+  shifts too (UXTB as well: `x64_movzx8()` is still unused); SBC is
+  ADC of NOT(Rm), so no carry inversion; CSEL builds Rm's value first
+  and CMOVs, as the condition test is the last thing before it; the
+  divides branch around #DE (divisor 0 gives 0, signed -1 is NEG);
+  CLZ is BSR with a CMOV of -1 for 0 (no LZCNT: not every host has
+  it); CLS is CLZ(x EOR x ASR 1) - 1; RBIT is BSWAP and three swaps
+  of nibbles, pairs and bits; SMADDL is the 32-bit IMUL's EDX:EAX
+  joined. `decode_bit_masks()` is now `arm64_decode_bit_masks()`,
+  shared with the JIT. test_arm64_jit.c: 21 covered data processing
+  classes (some narrowed so valid encodings are frequent), CRC32 kept
+  as the interpreter's, test_blocks drawing from all 21, 34 more
+  instructions in test_flags' edge pairs (divides by 0 and -1, the
+  most negative value, the multiplies, the shifts by a register, the
+  counts), and test_bit_flips: 13 instructions and each encoding one
+  bit away that is still data processing (random encodings missed
+  immr, imms or lsb = 32 at 32 bits, and bits the narrowed classes
+  fix). Hand-made faults before the mutation run: SBFM shifting
+  logically, CLS off by one, SDIV by -1 not negated, SBC without NOT,
+  ADC's carry from bit 28, RBIT without its last swap, CCMP's nzcv
+  shifted by 27: all failed.
+  Mutation (perf8): 847 mutants, 818 killed, 29 equivalent (fields one
+  bit wider where the bit is fixed or masked off, shortcuts whose
+  general path gives the same, an array size, REX of a register below
+  8, CLS with ASR 2: the top differing bit is the same for any shift,
+  and the interpreter's bitfield check of DecodeBitMasks(), which the
+  checks before it make unreachable). It found 14 gaps, which
+  test_bit_flips closes: immr, imms and lsb = 32 at 32 bits, the top
+  bit of the 2 and 1 source opcodes, S of the 2 source group, opcode2
+  of the 1 source group, and bit 15 of ADC's op3.

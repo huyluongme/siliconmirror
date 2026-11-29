@@ -3,8 +3,8 @@
 Update this file at the end of every task, in the same commit as the
 work (or the next one), so a new session starts from here.
 
-- **Date:** 2026-11-28
-- **master:** 3990140 (phase 3a.4 and its notes; 3b.1 on top once
+- **Date:** 2026-11-29
+- **master:** 29e1275 (phase 3b.1 and its notes; 3b.2 on top once
   committed).
 - **Phase 3.0 done:** the profile before the JIT, in
   `.claude/knowledge/performance.md` ("Phase 3.0"): 92 % of Pi OS's host
@@ -17,27 +17,25 @@ work (or the next one), so a new session starts from here.
   (`docs/boot-logs/raspi3b-raspios.log`, `tests/raspios/`).
   Networking to the host is done: `-net tap`, `-net pcap`, `-net user`
   with TCP and `hostfwd`.
-- **Last task:** performance phase 3b.1: integer instructions and
-  branches in native code (`src/cpu/arm64/jit_insn.c`): ADR/ADRP,
-  ADD/SUB (immediate, shifted register) with and without flags,
-  MOVN/MOVZ/MOVK, logical (shifted register), B, BL, B.cond, CBZ/CBNZ,
-  TBZ/TBNZ, BR, BLR, RET; the rest stays calls of the interpreter. The
-  cache key gains PSTATE.SP (`ARM64_JIT_FLAGS()`). A differential test
-  in test_arm64_jit.c runs random encodings of 18 classes from random
-  states at every EL against the interpreter and checks which got code
-  of their own. Measured (bench.sh, off -> on): loop 2.30 -> 0.68 s
-  (296 M instructions/s), U-Boot -clock virtual 38.6 -> 32.0 s. Plan
-  and details: `.claude/knowledge/performance.md`, "Phase 3b".
+- **Last task:** performance phase 3b.2: the rest of the integer
+  instructions in native code (`src/cpu/arm64/jit_insn.c`): logical
+  immediate, bitfield moves, EXTR, extended register, ADC/SBC,
+  CCMP/CCMN, the CSEL family, multiplies, divides, shifts by a
+  register, REV, CLZ, CLS, RBIT; only CRC32/CRC32C stay with the
+  interpreter in the two data processing groups. x64.c gained shifts
+  by CL, NEG, MUL, IMUL, DIV, IDIV, CDQ, CMOVcc, BSR, BSWAP.
+  test_arm64_jit.c: 21 covered classes, edge pairs for the new
+  instructions, a bit-flip test. Mutation perf8: 847 mutants, 818
+  killed, 29 equivalent. Not measured yet (3b.3). Details:
+  `.claude/knowledge/performance.md`, "Phase 3b".
 
 ## Next tasks
 
-1. **Next: performance phase 3b.2**: the rest of the integer
-   instructions in jit_insn.c (logical immediate, bitfield, EXTR,
-   extended register, ADC/SBC, CCMP/CCMN, CSEL family, multiplies,
-   divides, variable shifts, REV, CLZ, CLS, RBIT; CRC32 stays), each
-   class moved to `covered` in test_arm64_jit.c's table; then 3b.3
-   (measure, docs), 3c (loads and stores), 3d (lazy NZCV), 3e
-   (chaining). Plan: `.claude/knowledge/performance.md`, "Phase 3b".
+1. **Next: performance phase 3b.3**: measure (bench.sh, off -> on:
+   loop, U-Boot -clock virtual and host), the README's -jit line, and
+   whether `x64_movzx8()` (still unused) stays; then 3c (loads and
+   stores), 3d (lazy NZCV), 3e (chaining). Plan:
+   `.claude/knowledge/performance.md`, "Phase 3b".
 2. The console hang: typing while the kernel prints a line (see
    tests/linux/user.txt); find which side (PL011 or the guest) loops.
 3. Display (HVS channels, pixelvalves, HDMI) and USB keyboard/mouse.
