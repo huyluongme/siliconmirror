@@ -275,10 +275,79 @@ void x64_shift_ri(X64Emitter *e, X64Shift op, X64Width w, X64Reg reg,
 	}
 }
 
+void x64_shift_cl(X64Emitter *e, X64Shift op, X64Width w, X64Reg reg)
+{
+	/* D3 /op: op r/m, CL */
+	op_rr(e, w, 0xD3, op, reg);
+}
+
+/* The unary group F7 /op: 2 NOT, 3 NEG, 4 MUL, 5 IMUL, 6 DIV, 7 IDIV. */
+static void unary(X64Emitter *e, X64Width w, unsigned op, X64Reg reg)
+{
+	op_rr(e, w, 0xF7, op, reg);
+}
+
 void x64_not(X64Emitter *e, X64Width w, X64Reg reg)
 {
-	/* F7 /2: NOT r/m */
-	op_rr(e, w, 0xF7, 2, reg);
+	unary(e, w, 2, reg);
+}
+
+void x64_neg(X64Emitter *e, X64Width w, X64Reg reg)
+{
+	unary(e, w, 3, reg);
+}
+
+void x64_mul(X64Emitter *e, X64Width w, X64Reg reg)
+{
+	unary(e, w, 4, reg);
+}
+
+void x64_imul(X64Emitter *e, X64Width w, X64Reg reg)
+{
+	unary(e, w, 5, reg);
+}
+
+void x64_imul_rr(X64Emitter *e, X64Width w, X64Reg dst, X64Reg src)
+{
+	/* 0F AF /r: IMUL r, r/m */
+	op2_rr(e, w, 0xAF, dst, src);
+}
+
+void x64_div(X64Emitter *e, X64Width w, X64Reg reg)
+{
+	unary(e, w, 6, reg);
+}
+
+void x64_idiv(X64Emitter *e, X64Width w, X64Reg reg)
+{
+	unary(e, w, 7, reg);
+}
+
+void x64_cdq(X64Emitter *e, X64Width w)
+{
+	/* 99: CDQ; REX.W 99: CQO */
+	rex(e, w, 0, 0);
+	emit8(e, 0x99);
+}
+
+void x64_cmov(X64Emitter *e, X64Cond cond, X64Width w, X64Reg dst, X64Reg src)
+{
+	/* 0F 40+cc /r: CMOVcc r, r/m */
+	op2_rr(e, w, (uint8_t)(0x40 | cond), dst, src);
+}
+
+void x64_bsr(X64Emitter *e, X64Width w, X64Reg dst, X64Reg src)
+{
+	/* 0F BD /r: BSR r, r/m */
+	op2_rr(e, w, 0xBD, dst, src);
+}
+
+void x64_bswap(X64Emitter *e, X64Width w, X64Reg reg)
+{
+	/* 0F C8+rd: BSWAP r32; REX.W for r64, REX.B for R8-R15 */
+	rex(e, w, 0, reg);
+	emit8(e, 0x0F);
+	emit8(e, (uint8_t)(0xC8 | (reg & 7)));
 }
 
 void x64_setcc(X64Emitter *e, X64Cond cond, X64Reg reg)

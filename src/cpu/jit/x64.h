@@ -154,8 +154,49 @@ void x64_test_rr(X64Emitter *e, X64Width w, X64Reg a, X64Reg b);
 void x64_shift_ri(X64Emitter *e, X64Shift op, X64Width w, X64Reg reg,
                   uint8_t count);
 
+/* op reg, CL: the same, by the count in CL. */
+void x64_shift_cl(X64Emitter *e, X64Shift op, X64Width w, X64Reg reg);
+
 /* NOT reg: each bit inverted; flags are kept. */
 void x64_not(X64Emitter *e, X64Width w, X64Reg reg);
+
+/* NEG reg: 0 - reg, with the flags of that subtraction. */
+void x64_neg(X64Emitter *e, X64Width w, X64Reg reg);
+
+/*
+ * MUL reg and IMUL reg: RDX:RAX (EDX:EAX at 32 bits) = RAX * reg,
+ * unsigned or signed. IMUL dst, src: dst = the low half of dst * src.
+ * The flags are left as the SDM says, CF and OF set by an overflow.
+ */
+void x64_mul(X64Emitter *e, X64Width w, X64Reg reg);
+void x64_imul(X64Emitter *e, X64Width w, X64Reg reg);
+void x64_imul_rr(X64Emitter *e, X64Width w, X64Reg dst, X64Reg src);
+
+/*
+ * DIV reg and IDIV reg: RAX = RDX:RAX / reg and RDX = the remainder,
+ * unsigned or signed, rounding towards zero. A divisor of 0, or a
+ * quotient too wide for RAX, raises #DE: the caller must rule them out.
+ * CDQ (CQO at 64 bits): RDX = copies of the sign bit of RAX, for IDIV.
+ */
+void x64_div(X64Emitter *e, X64Width w, X64Reg reg);
+void x64_idiv(X64Emitter *e, X64Width w, X64Reg reg);
+void x64_cdq(X64Emitter *e, X64Width w);
+
+/*
+ * CMOVcc dst, src: dst = src when cond holds. At 32 bits the top half of
+ * dst is cleared even when cond does not hold. Flags are kept.
+ */
+void x64_cmov(X64Emitter *e, X64Cond cond, X64Width w, X64Reg dst, X64Reg src);
+
+/*
+ * BSR dst, src: dst = the number of the highest set bit of src, and ZF
+ * clear; when src is 0, ZF is set and dst undefined (Intel) or kept
+ * (AMD), so a caller must not use it.
+ */
+void x64_bsr(X64Emitter *e, X64Width w, X64Reg dst, X64Reg src);
+
+/* BSWAP reg: the order of its 4 or 8 bytes reversed. Flags are kept. */
+void x64_bswap(X64Emitter *e, X64Width w, X64Reg reg);
 
 /*
  * SETcc reg: the low byte of reg is 1 when cond holds, else 0; the rest

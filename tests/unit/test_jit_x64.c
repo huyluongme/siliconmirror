@@ -281,6 +281,78 @@ static void test_not(void)
 	/* not rcx */
 }
 
+static void test_shift_cl(void)
+{
+	CASE(x64_shift_cl(&e, X64_SHL, X64_32, X64_RAX), 0xD3, 0xE0);
+	/* shl eax, cl */
+	CASE(x64_shift_cl(&e, X64_SHR, X64_64, X64_RDX), 0x48, 0xD3, 0xEA);
+	/* shr rdx, cl */
+	CASE(x64_shift_cl(&e, X64_SAR, X64_32, X64_R9), 0x41, 0xD3, 0xF9);
+	/* sar r9d, cl */
+	CASE(x64_shift_cl(&e, X64_ROR, X64_64, X64_R11), 0x49, 0xD3, 0xCB);
+	/* ror r11, cl */
+}
+
+static void test_unary(void)
+{
+	CASE(x64_neg(&e, X64_32, X64_RAX), 0xF7, 0xD8); /* neg eax */
+	CASE(x64_neg(&e, X64_64, X64_R10), 0x49, 0xF7, 0xDA);
+	/* neg r10 */
+	CASE(x64_mul(&e, X64_64, X64_RCX), 0x48, 0xF7, 0xE1); /* mul rcx */
+	CASE(x64_mul(&e, X64_32, X64_RSI), 0xF7, 0xE6);       /* mul esi */
+	CASE(x64_imul(&e, X64_64, X64_RCX), 0x48, 0xF7, 0xE9);
+	/* imul rcx */
+	CASE(x64_imul(&e, X64_32, X64_R8), 0x41, 0xF7, 0xE8);
+	/* imul r8d */
+	CASE(x64_div(&e, X64_64, X64_RCX), 0x48, 0xF7, 0xF1); /* div rcx */
+	CASE(x64_div(&e, X64_32, X64_R11), 0x41, 0xF7, 0xF3);
+	/* div r11d */
+	CASE(x64_idiv(&e, X64_64, X64_RCX), 0x48, 0xF7, 0xF9);
+	/* idiv rcx */
+	CASE(x64_idiv(&e, X64_32, X64_RSI), 0xF7, 0xFE); /* idiv esi */
+	CASE(x64_cdq(&e, X64_32), 0x99);                 /* cdq */
+	CASE(x64_cdq(&e, X64_64), 0x48, 0x99);           /* cqo */
+}
+
+static void test_imul_rr(void)
+{
+	CASE(x64_imul_rr(&e, X64_32, X64_RAX, X64_RCX), 0x0F, 0xAF, 0xC1);
+	/* imul eax, ecx */
+	CASE(x64_imul_rr(&e, X64_64, X64_RDX, X64_R9), 0x49, 0x0F, 0xAF, 0xD1);
+	/* imul rdx, r9 */
+	CASE(x64_imul_rr(&e, X64_64, X64_R10, X64_RSI), 0x4C, 0x0F, 0xAF, 0xD6);
+	/* imul r10, rsi */
+}
+
+static void test_cmov(void)
+{
+	CASE(x64_cmov(&e, X64_AE, X64_32, X64_RAX, X64_RCX), 0x0F, 0x43, 0xC1);
+	/* cmovae eax, ecx */
+	CASE(x64_cmov(&e, X64_E, X64_64, X64_RDX, X64_R9), 0x49, 0x0F, 0x44, 0xD1);
+	/* cmove rdx, r9 */
+	CASE(x64_cmov(&e, X64_B, X64_64, X64_R10, X64_RAX), 0x4C, 0x0F, 0x42, 0xD0);
+	/* cmovb r10, rax */
+	CASE(x64_cmov(&e, X64_S, X64_32, X64_RSI, X64_RDI), 0x0F, 0x48, 0xF7);
+	/* cmovs esi, edi */
+}
+
+static void test_bsr_bswap(void)
+{
+	CASE(x64_bsr(&e, X64_32, X64_RAX, X64_RCX), 0x0F, 0xBD, 0xC1);
+	/* bsr eax, ecx */
+	CASE(x64_bsr(&e, X64_64, X64_R9, X64_RDX), 0x4C, 0x0F, 0xBD, 0xCA);
+	/* bsr r9, rdx */
+	CASE(x64_bsr(&e, X64_64, X64_RDX, X64_R12), 0x49, 0x0F, 0xBD, 0xD4);
+	/* bsr rdx, r12 */
+	CASE(x64_bswap(&e, X64_32, X64_RAX), 0x0F, 0xC8); /* bswap eax */
+	CASE(x64_bswap(&e, X64_64, X64_RCX), 0x48, 0x0F, 0xC9);
+	/* bswap rcx */
+	CASE(x64_bswap(&e, X64_32, X64_R9), 0x41, 0x0F, 0xC9);
+	/* bswap r9d */
+	CASE(x64_bswap(&e, X64_64, X64_R15), 0x49, 0x0F, 0xCF);
+	/* bswap r15 */
+}
+
 static void test_setcc(void)
 {
 	CASE(x64_setcc(&e, X64_S, X64_RAX), 0x0F, 0x98, 0xC0); /* sets al */
@@ -666,6 +738,117 @@ static void test_run_bits(void)
 	CHECK_EQ(call(top, 1, 0, 0, 0), (UINT64_MAX << 8) | 1);
 }
 
+/* rax = rdi shifted by rsi through CL, at w bits. */
+static uint64_t run_shift_cl(X64Shift op, X64Width w, uint64_t a, uint64_t n)
+{
+	X64Emitter e = start();
+
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_mov_rr(&e, X64_64, X64_RCX, X64_RSI);
+	x64_shift_cl(&e, op, w, X64_RAX);
+	x64_ret(&e);
+	return call(finish(&e), a, n, 0, 0);
+}
+
+static void test_run_arith(void)
+{
+	CHECK_EQ(run_shift_cl(X64_SHL, X64_64, 1, 65), 2); /* masked to 6 bits */
+	CHECK_EQ(run_shift_cl(X64_SHR, X64_32, UINT64_MAX, 36), 0x0FFFFFFF);
+	CHECK_EQ(run_shift_cl(X64_SAR, X64_64, (uint64_t)INT64_MIN, 63),
+	         UINT64_MAX);
+	CHECK_EQ(run_shift_cl(X64_ROR, X64_32, 0x12345678, 8), 0x78123456);
+
+	/* rax = the high half of rdi * rsi, unsigned, then signed. */
+	X64Emitter e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_mul(&e, X64_64, X64_RSI);
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDX);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), UINT64_MAX, UINT64_MAX, 0, 0), UINT64_MAX - 1);
+
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_imul(&e, X64_64, X64_RSI);
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDX);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), UINT64_MAX, 5, 0, 0), UINT64_MAX);
+
+	/* The low halves at 32 bits: EDX:EAX, and IMUL r, r. */
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_mul(&e, X64_32, X64_RSI);
+	x64_shift_ri(&e, X64_SHL, X64_64, X64_RDX, 32);
+	x64_alu_rr(&e, X64_OR, X64_64, X64_RAX, X64_RDX);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), 0xFFFFFFFF, 0x100000002, 0, 0), 0x1FFFFFFFE);
+
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_imul_rr(&e, X64_32, X64_RAX, X64_RSI);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), 0x10000, 0x10003, 0, 0), 0x30000);
+
+	/* rax = rdi / rsi, unsigned with RDX 0, signed with CQO and CDQ. */
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_mov_ri(&e, X64_RDX, 0);
+	x64_div(&e, X64_64, X64_RSI);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), UINT64_MAX, 2, 0, 0), INT64_MAX);
+
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_cdq(&e, X64_64);
+	x64_idiv(&e, X64_64, X64_RSI);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), (uint64_t)-7, 2, 0, 0), (uint64_t)-3);
+
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_cdq(&e, X64_32);
+	x64_idiv(&e, X64_32, X64_RSI);
+	x64_neg(&e, X64_32, X64_RAX);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), 0xFFFFFFF9, 2, 0, 0), 3);
+
+	/* rax = rdx when rdi < rsi, else rcx; 32-bit CMOV clears the top. */
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RCX);
+	x64_alu_rr(&e, X64_CMP, X64_64, X64_RDI, X64_RSI);
+	x64_cmov(&e, X64_B, X64_64, X64_RAX, X64_RDX);
+	x64_ret(&e);
+	Fn select = finish(&e);
+	CHECK_EQ(call(select, 1, 2, 0x55, 0x66), 0x55);
+	CHECK_EQ(call(select, 2, 2, 0x55, 0x66), 0x66);
+
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RCX);
+	x64_alu_rr(&e, X64_CMP, X64_64, X64_RDI, X64_RSI);
+	x64_cmov(&e, X64_B, X64_32, X64_RAX, X64_RDX);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), 2, 2, 0x55, UINT64_MAX), 0xFFFFFFFF);
+
+	/* rax = the highest set bit of rdi; then the bytes of rdi reversed. */
+	e = start();
+	x64_bsr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_ret(&e);
+	Fn highest = finish(&e);
+	CHECK_EQ(call(highest, 1, 0, 0, 0), 0);
+	CHECK_EQ(call(highest, (uint64_t)1 << 63 | 5, 0, 0, 0), 63);
+
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_bswap(&e, X64_64, X64_RAX);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), 0x0102030405060708, 0, 0, 0), 0x0807060504030201);
+
+	e = start();
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_bswap(&e, X64_32, X64_RAX);
+	x64_ret(&e);
+	CHECK_EQ(call(finish(&e), 0xFFFFFFFF01020304, 0, 0, 0), 0x04030201);
+}
+
 /* Loads and stores on a block of memory given in rdi; r12 and rbp, with
  * their special encodings, are saved, used as bases and restored. */
 static void test_run_memory(void)
@@ -778,6 +961,7 @@ static void test_run(void)
 	RUN_TEST(test_run_alu);
 	RUN_TEST(test_run_mov);
 	RUN_TEST(test_run_bits);
+	RUN_TEST(test_run_arith);
 	RUN_TEST(test_run_memory);
 	RUN_TEST(test_run_call);
 	RUN_TEST(test_run_jumps);
@@ -810,6 +994,11 @@ int main(void)
 	RUN_TEST(test_test_rr);
 	RUN_TEST(test_shift_ri);
 	RUN_TEST(test_not);
+	RUN_TEST(test_shift_cl);
+	RUN_TEST(test_unary);
+	RUN_TEST(test_imul_rr);
+	RUN_TEST(test_cmov);
+	RUN_TEST(test_bsr_bswap);
 	RUN_TEST(test_setcc);
 	RUN_TEST(test_movzx8);
 	RUN_TEST(test_bt);
