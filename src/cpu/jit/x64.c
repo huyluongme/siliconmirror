@@ -131,16 +131,16 @@ static void op2_rr(X64Emitter *e, X64Width w, uint8_t opcode, unsigned reg,
 }
 
 /*
- * 0F opcode with ModR/M, where rm is a byte register: with a REX prefix,
+ * 0F opcode with ModR/M /0, where rm is a byte register: with a REX prefix,
  * even an empty one, 4-7 are SPL, BPL, SIL and DIL (SDM vol. 2, 2.2.1.2,
  * and the note "r/m8 can not be encoded to access ... AH, BH, CH, DH if a
  * REX prefix is used").
  */
-static void op2_rr8(X64Emitter *e, uint8_t opcode, unsigned reg, unsigned rm)
+static void op2_rr8(X64Emitter *e, uint8_t opcode, unsigned rm)
 {
-	if (rm >= 4 && rm < 8 && reg < 8)
+	if (rm >= 4 && rm < 8)
 		emit8(e, 0x40);
-	op2_rr(e, X64_32, opcode, reg, rm);
+	op2_rr(e, X64_32, opcode, 0, rm);
 }
 
 void x64_push(X64Emitter *e, X64Reg reg)
@@ -353,13 +353,7 @@ void x64_bswap(X64Emitter *e, X64Width w, X64Reg reg)
 void x64_setcc(X64Emitter *e, X64Cond cond, X64Reg reg)
 {
 	/* 0F 90+cc /0: SETcc r/m8 */
-	op2_rr8(e, (uint8_t)(0x90 | cond), 0, reg);
-}
-
-void x64_movzx8(X64Emitter *e, X64Reg dst, X64Reg src)
-{
-	/* 0F B6 /r: MOVZX r32, r/m8 */
-	op2_rr8(e, 0xB6, dst, src);
+	op2_rr8(e, (uint8_t)(0x90 | cond), reg);
 }
 
 void x64_bt_rr(X64Emitter *e, X64Width w, X64Reg reg, X64Reg bit)

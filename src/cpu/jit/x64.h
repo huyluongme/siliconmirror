@@ -205,9 +205,6 @@ void x64_bswap(X64Emitter *e, X64Width w, X64Reg reg);
  */
 void x64_setcc(X64Emitter *e, X64Cond cond, X64Reg reg);
 
-/* MOVZX dst, src: dst (32 bits, so all 64) is the low byte of src. */
-void x64_movzx8(X64Emitter *e, X64Reg dst, X64Reg src);
-
 /*
  * BT reg, bit: CF is bit number bit of reg, where the processor masks a
  * bit number to 5 bits (32) or 6 bits (64); BT reg, imm8 takes it from an
