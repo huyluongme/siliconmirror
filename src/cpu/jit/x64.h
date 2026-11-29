@@ -67,6 +67,14 @@ typedef enum X64Alu {
 } X64Alu;
 
 /* The conditions of Jcc (SDM vol. 1, appendix B), by their number. */
+/* The shifts and rotations of C1 /digit, D1 /digit, by their digit. */
+typedef enum X64Shift {
+	X64_ROR = 1,
+	X64_SHL = 4,
+	X64_SHR = 5,
+	X64_SAR = 7,
+} X64Shift;
+
 typedef enum X64Cond {
 	X64_O, /* overflow */
 	X64_NO,
@@ -137,6 +145,35 @@ void x64_alu_mi(X64Emitter *e, X64Alu op, X64Width w, X64Reg base, int32_t disp,
 
 /* TEST a, b. */
 void x64_test_rr(X64Emitter *e, X64Width w, X64Reg a, X64Reg b);
+
+/*
+ * op reg, count: a shift or a rotation by count, which the processor
+ * masks to 5 bits (32) or 6 bits (64). A count of 1 takes the short form
+ * D1, as GNU as does. Flags as the SDM gives for each.
+ */
+void x64_shift_ri(X64Emitter *e, X64Shift op, X64Width w, X64Reg reg,
+                  uint8_t count);
+
+/* NOT reg: each bit inverted; flags are kept. */
+void x64_not(X64Emitter *e, X64Width w, X64Reg reg);
+
+/*
+ * SETcc reg: the low byte of reg is 1 when cond holds, else 0; the rest
+ * of reg is kept. A REX prefix makes 4-7 SPL, BPL, SIL and DIL rather
+ * than AH, CH, DH and BH. Flags are kept.
+ */
+void x64_setcc(X64Emitter *e, X64Cond cond, X64Reg reg);
+
+/* MOVZX dst, src: dst (32 bits, so all 64) is the low byte of src. */
+void x64_movzx8(X64Emitter *e, X64Reg dst, X64Reg src);
+
+/*
+ * BT reg, bit: CF is bit number bit of reg, where the processor masks a
+ * bit number to 5 bits (32) or 6 bits (64); BT reg, imm8 takes it from an
+ * immediate. The other status flags are undefined afterwards.
+ */
+void x64_bt_rr(X64Emitter *e, X64Width w, X64Reg reg, X64Reg bit);
+void x64_bt_ri(X64Emitter *e, X64Width w, X64Reg reg, uint8_t bit);
 
 /* CALL target: relative when it is within reach, else through RAX,
  * which it then overwrites (RAX is not kept across a call anyway). */

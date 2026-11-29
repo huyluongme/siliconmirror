@@ -120,6 +120,29 @@ static void op_rm(X64Emitter *e, X64Width w, uint8_t opcode, unsigned reg,
 	modrm_mem(e, reg, base, disp);
 }
 
+/* 0F opcode with ModR/M: reg and the register rm. */
+static void op2_rr(X64Emitter *e, X64Width w, uint8_t opcode, unsigned reg,
+                   unsigned rm)
+{
+	rex(e, w, reg, rm);
+	emit8(e, 0x0F);
+	emit8(e, opcode);
+	modrm_reg(e, reg, rm);
+}
+
+/*
+ * 0F opcode with ModR/M, where rm is a byte register: with a REX prefix,
+ * even an empty one, 4-7 are SPL, BPL, SIL and DIL (SDM vol. 2, 2.2.1.2,
+ * and the note "r/m8 can not be encoded to access ... AH, BH, CH, DH if a
+ * REX prefix is used").
+ */
+static void op2_rr8(X64Emitter *e, uint8_t opcode, unsigned reg, unsigned rm)
+{
+	if (rm >= 4 && rm < 8 && reg < 8)
+		emit8(e, 0x40);
+	op2_rr(e, X64_32, opcode, reg, rm);
+}
+
 void x64_push(X64Emitter *e, X64Reg reg)
 {
 	/* 50+rd: PUSH r64, REX.B for R8-R15 */
@@ -237,6 +260,50 @@ void x64_test_rr(X64Emitter *e, X64Width w, X64Reg a, X64Reg b)
 {
 	/* 85 /r: TEST r/m, r */
 	op_rr(e, w, 0x85, b, a);
+}
+
+void x64_shift_ri(X64Emitter *e, X64Shift op, X64Width w, X64Reg reg,
+                  uint8_t count)
+{
+	if (count == 1) {
+		/* D1 /op: op r/m, 1 */
+		op_rr(e, w, 0xD1, op, reg);
+	} else {
+		/* C1 /op ib: op r/m, imm8 */
+		op_rr(e, w, 0xC1, op, reg);
+		emit8(e, count);
+	}
+}
+
+void x64_not(X64Emitter *e, X64Width w, X64Reg reg)
+{
+	/* F7 /2: NOT r/m */
+	op_rr(e, w, 0xF7, 2, reg);
+}
+
+void x64_setcc(X64Emitter *e, X64Cond cond, X64Reg reg)
+{
+	/* 0F 90+cc /0: SETcc r/m8 */
+	op2_rr8(e, (uint8_t)(0x90 | cond), 0, reg);
+}
+
+void x64_movzx8(X64Emitter *e, X64Reg dst, X64Reg src)
+{
+	/* 0F B6 /r: MOVZX r32, r/m8 */
+	op2_rr8(e, 0xB6, dst, src);
+}
+
+void x64_bt_rr(X64Emitter *e, X64Width w, X64Reg reg, X64Reg bit)
+{
+	/* 0F A3 /r: BT r/m, r */
+	op2_rr(e, w, 0xA3, bit, reg);
+}
+
+void x64_bt_ri(X64Emitter *e, X64Width w, X64Reg reg, uint8_t bit)
+{
+	/* 0F BA /4 ib: BT r/m, imm8 */
+	op2_rr(e, w, 0xBA, 4, reg);
+	emit8(e, bit);
 }
 
 void x64_call(X64Emitter *e, uintptr_t target)
