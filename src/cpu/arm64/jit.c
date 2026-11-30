@@ -11,7 +11,8 @@
  * same 4KB page, at most BLOCK_MAX of them. It ends after an instruction
  * of the group "Branches, Exception Generating and System instructions"
  * of C4.1: they may change the PC, PSTATE, the translation regime or the
- * interrupt masks. An instruction that jit_insn.c translates has code of
+ * interrupt masks; but not after MRS, a hint or a barrier, which do not
+ * (ends_block()). An instruction that jit_insn.c translates has code of
  * its own (phase 3b: integer data processing and branches; 3c: loads and
  * stores of the general-purpose registers); each other one is a call of
  * block_step(), the interpreter's step without its fetch, with the word
@@ -76,9 +77,24 @@
 
 #define BLOCK_MAX ARM64_JIT_BLOCK_MAX
 
-/* Whether a block ends after insn. */
+/*
+ * Whether a block ends after insn: an instruction of the group
+ * "Branches, Exception Generating and System instructions" of C4.1, but
+ * MRS, the hints (bits 31:12 = 0xd5032, Rt 31) and the barriers (0xd5033,
+ * Rt 31), which change nothing that the code of a block or the interrupt
+ * rule takes as fixed (phase 3e.1): MRS writes a general-purpose
+ * register, the barriers and hints are NOP in this model but for CLREX,
+ * which clears the monitor, SEV and SEVL, which set Event Registers, and
+ * WFE and WFI, which may halt the core. What they may change besides,
+ * block_step() sees: an exception (a trap), the interrupt inputs, the
+ * core's state, a stop.
+ */
 static bool ends_block(uint32_t insn)
 {
+	if ((insn & 0xfff00000) == 0xd5300000) /* MRS: L 1, op0 1x */
+		return false;
+	if ((insn & 0xffffe01f) == 0xd503201f) /* CRn 0010 or 0011, Rt 31 */
+		return false;
 	return arm64_group(insn) == ARM64_GROUP_BRANCH_SYS;
 }
 

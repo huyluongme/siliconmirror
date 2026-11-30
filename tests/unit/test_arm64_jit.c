@@ -106,6 +106,9 @@ static const uint32_t irq_handler[] = {
 #define ADD_X5 0x910004a5   /* add x5, x5, #1 */
 #define ADD_X0 0x91000400   /* add x0, x0, #1 */
 #define WFI 0xd503207f      /* wfi */
+#define WFE 0xd503205f      /* wfe */
+#define SEV 0xd503209f      /* sev */
+#define SEVL 0xd50320bf     /* sevl */
 #define X9_PROBE 0xd2a20009 /* movz x9, #0x1000, lsl #16 */
 
 static void put(Side *s, uint64_t pa, const uint32_t *words, size_t n)
@@ -261,9 +264,10 @@ static const JitBlock *block(const Pair *p, uint64_t va)
 }
 
 /*
- * A loop: blocks end at branches and at system instructions, and the
- * first instruction of a page is the interpreter's, whose fetch fills
- * the page cache.
+ * A loop: blocks end at branches, and the first instruction of a page
+ * is the interpreter's, whose fetch fills the page cache. WFI does not
+ * end a block (phase 3e.1): the last one goes on to 64 instructions,
+ * through the UDFs after the program.
  */
 static const uint32_t loop[] = {
 	0xd2800000, /* mov x0, #0 */
@@ -288,7 +292,7 @@ static void test_loop(void)
 			CHECK(block(&p, CODE) == NULL);
 			CHECK(block(&p, CODE + 4) && block(&p, CODE + 4)->count == 4);
 			CHECK(block(&p, CODE + 8) && block(&p, CODE + 8)->count == 3);
-			CHECK(block(&p, CODE + 20) && block(&p, CODE + 20)->count == 1);
+			CHECK(block(&p, CODE + 20) && block(&p, CODE + 20)->count == 64);
 		}
 		pair_free(&p);
 	}
@@ -518,7 +522,8 @@ static void test_length(void)
 		if (run == 1) {
 			CHECK_EQ(p.jit.jit->translations, 2);
 			CHECK(block(&p, CODE + 4) && block(&p, CODE + 4)->count == 64);
-			CHECK(block(&p, CODE + 260) && block(&p, CODE + 260)->count == 36);
+			/* The WFI does not end it: 35 ADDs, the WFI and 28 UDFs. */
+			CHECK(block(&p, CODE + 260) && block(&p, CODE + 260)->count == 64);
 		}
 		pair_free(&p);
 	}
@@ -526,7 +531,7 @@ static void test_length(void)
 	/*
 	 * From 0x80fdc, 11 ADDs and a WFI: the interpreter's first, a block
 	 * of eight to the end of the page, the interpreter's first of the
-	 * next page, a block of two.
+	 * next page, a block of 64 (an ADD, the WFI and UDFs).
 	 */
 	for (int run = 0; run < 2; run++) {
 		PAIR_INIT(&p, 1, adds);
@@ -537,7 +542,7 @@ static void test_length(void)
 		if (run == 1) {
 			CHECK_EQ(p.jit.jit->translations, 2);
 			CHECK(block(&p, 0x80fe0) && block(&p, 0x80fe0)->count == 8);
-			CHECK(block(&p, 0x81004) && block(&p, 0x81004)->count == 2);
+			CHECK(block(&p, 0x81004) && block(&p, 0x81004)->count == 64);
 		}
 		pair_free(&p);
 	}
@@ -667,7 +672,8 @@ static void test_patch_own(void)
 			CHECK_EQ(p.jit.jit->dropped, 1);
 			CHECK_EQ(p.jit.jit->translations, 2);
 			CHECK(block(&p, CODE + 4) == NULL);
-			CHECK(block(&p, CODE + 8) && block(&p, CODE + 8)->count == 3);
+			/* Two ADDs, the WFI and UDFs. */
+			CHECK(block(&p, CODE + 8) && block(&p, CODE + 8)->count == 64);
 		}
 		pair_free(&p);
 	}
@@ -909,9 +915,14 @@ static void warm(Pair *p, unsigned el)
 	run_both(p, 1, B_SELF, __LINE__);
 }
 
-/* Whether insn is in the group of the branches, which end a block. */
+/*
+ * Whether insn ends a block: an instruction of the group of the
+ * branches, but MRS, the hints and the barriers (phase 3e.1).
+ */
 static bool ends_block(uint32_t insn)
 {
+	if ((insn & 0xfff00000) == 0xd5300000 || (insn & 0xffffe01f) == 0xd503201f)
+		return false;
 	return (insn >> 26 & 7) == 5;
 }
 
@@ -1019,6 +1030,18 @@ static const InsnClass classes[] = {
 	{"x11101", 0x7c000000, 0x74000000, false, true},
 	/* BR, BLR, RET and opc 3, UNDEFINED; any Rn. */
 	{"BR, BLR, RET", 0xff9ffc1f, 0xd61f0000, false, true},
+	/* Hints and barriers, Rt 31; and with any Rt, UNDEFINED but 31. */
+	{"hints", 0xfffff01f, 0xd503201f, false, true},
+	{"barriers, CLREX", 0xfffff01f, 0xd503301f, false, true},
+	{"hints, barriers, any Rt", 0xffffe000, 0xd5032000, false, true},
+	/*
+	 * Their fields with L 1, and with bits 31:22 1101011100 (branch
+	 * register opc 1000, op2 not 11111): UNDEFINED, never a NOP.
+	 */
+	{"hints, barriers with L 1", 0xffffe01f, 0xd523201f, false, true},
+	{"hints, barriers with bit 25", 0xffffe01f, 0xd703201f, false, true},
+	/* MRS, mostly UNDEFINED; test_system_mid() reads registers. */
+	{"MRS", 0xfff00000, 0xd5300000, false, true},
 	/* The interpreter's, each one. */
 	{"ADD, SUB (immediate, with tags), MIN, MAX (immediate)", 0x1f800000,
      0x11800000, true, false},
@@ -1027,10 +1050,23 @@ static const InsnClass classes[] = {
 
 #define DP_CLASSES 21
 
-/* CRC32 and CRC32C, which jit_insn.c leaves in the classes it covers. */
-static bool crc32(uint32_t insn)
+/*
+ * The instructions that jit_insn.c leaves to the interpreter in the
+ * classes it covers: CRC32 and CRC32C, MRS, CLREX, WFE, WFI, SEV and
+ * SEVL.
+ */
+static bool left(uint32_t insn)
 {
-	return (insn & 0x7fe0e000) == 0x1ac04000;
+	return (insn & 0x7fe0e000) == 0x1ac04000 ||
+	       (insn & 0xfff00000) == 0xd5300000 ||
+	       (insn & 0xfffff0ff) == 0xd503305f || insn == WFE || insn == WFI ||
+	       insn == SEV || insn == SEVL;
+}
+
+/* WFE and WFI, which may halt the core: test_system_mid() runs them. */
+static bool waits(uint32_t insn)
+{
+	return insn == WFE || insn == WFI;
 }
 
 /* A random encoding of class k. */
@@ -1052,6 +1088,51 @@ static uint32_t encoding(unsigned k)
 	return insn;
 }
 
+/*
+ * MRS, hints and barriers in the middle of a block (phase 3e.1): one
+ * block from the first MRS to the B, where the barriers, NOP, YIELD, the
+ * ADDs and the B have code of their own, the rest is the interpreter's.
+ * WFE goes on, as SEVL set the Event Register; WFI halts the core.
+ */
+static const uint32_t system_mid[] = {
+	0xd2800000, /* mov x0, #0 */
+	0xd53be041, /* mrs x1, cntvct_el0 */
+	ADD_X0,     /* add x0, x0, #1 */
+	0xd5033bbf, /* dmb ish */
+	0xd5033f9f, /* dsb sy */
+	0xd5033fdf, /* isb */
+	NOP,        /* nop */
+	0xd503203f, /* yield */
+	SEVL,       /* sevl */
+	WFE,        /* wfe */
+	0xd503305f, /* clrex */
+	0xd53b4203, /* mrs x3, nzcv */
+	ADD_X0,     /* add x0, x0, #1 */
+	WFI,        /* wfi */
+	B_SELF,     /* b . */
+};
+
+static void test_system_mid(void)
+{
+	Pair p;
+
+	for (int run = 0; run < 2; run++) {
+		PAIR_INIT(&p, 1, system_mid);
+		BOTH(&p, s, s->c[0]->nzcv = 0x60000000);
+		CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[0], 2);
+		CHECK_EQ(p.jit.c[0]->x[3], 0x60000000);
+		CHECK(!p.jit.c[0]->event_register);
+		CHECK_EQ(p.jit.c[0]->cpu.state, CPU_HALTED);
+		if (run == 1) {
+			CHECK_EQ(p.jit.jit->translations, 1);
+			CHECK(block(&p, CODE + 4) && block(&p, CODE + 4)->count == 14);
+			CHECK(block(&p, CODE + 4) && block(&p, CODE + 4)->native == 8);
+		}
+		pair_free(&p);
+	}
+}
+
 /* Encodings of each class. */
 #define ENCODINGS 160
 
@@ -1065,9 +1146,12 @@ static void test_insns(void)
 
 		for (unsigned i = 0; i < ENCODINGS; i++) {
 			uint32_t insn = encoding(k);
-			bool executed = check_insn(&p, insn);
+			bool executed;
 
-			executed = executed && classes[k].covered && !crc32(insn);
+			if (waits(insn))
+				continue;
+			executed = check_insn(&p, insn);
+			executed = executed && classes[k].covered && !left(insn);
 			check_native(&p, 1, false, insn, executed);
 			check_native(&p, 1, true, insn, executed);
 		}
@@ -1204,7 +1288,7 @@ static void test_bit_flips(void)
 
 			if (!data_processing(insn))
 				continue;
-			executed = check_insn(&p, insn) && !crc32(insn);
+			executed = check_insn(&p, insn) && !left(insn);
 			check_native(&p, 1, false, insn, executed);
 			check_native(&p, 1, true, insn, executed);
 		}
@@ -1946,6 +2030,7 @@ int main(void)
 	RUN_TEST(test_flags);
 	RUN_TEST(test_conditions);
 	RUN_TEST(test_blocks);
+	RUN_TEST(test_system_mid);
 	RUN_TEST(test_loads_stores);
 	RUN_TEST(test_fast_path);
 	RUN_TEST(test_watched_store);

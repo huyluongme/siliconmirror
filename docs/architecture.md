@@ -261,7 +261,10 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
 
 - A block starts at the PC and holds the instructions after it in the
   same 4 KB page of RAM, at most 64: it ends after a branch, an
-  exception-generating or a System instruction. It is found through the
+  exception-generating or a System instruction, but not after MRS, a
+  hint or a barrier, which change nothing that the block takes as fixed
+  (DMB, DSB, ISB and the hints that do nothing have no code at all). It
+  is found through the
   fetch page cache, so with the interpreter's translation and permission
   checks; on a miss the interpreter steps the instruction and its fetch
   fills that cache. The cache key is (PA, VA, Exception level,

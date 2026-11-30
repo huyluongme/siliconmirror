@@ -15,6 +15,7 @@
  * Immediate and Data Processing -- Register, but CRC32 and CRC32C, which
  * stay with the interpreter (x86's CRC32 instruction is CRC-32C only);
  * and the branches: B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ, BR, BLR and RET;
+ * the barriers and hints that do nothing in this model (phase 3e.1);
  * the loads and stores of the general-purpose registers: the load/store
  * register classes (all the addressing modes, the unprivileged forms,
  * the prefetches), the literal loads and the pairs. The SIMD&FP forms
@@ -838,6 +839,29 @@ static bool branch_register(Arm64Jit *j, uint32_t insn)
 	return true;
 }
 
+/*
+ * The System instructions that the interpreter runs as NOP, as
+ * system_space(), hint() and barrier() of branch_sys.c decode them: DMB,
+ * DSB and ISB (op2 4 to 6), and the hints but WFE, WFI, SEV and SEVL
+ * (CRm:op2 2 to 5), each with Rt 31. Their code is none: the block only
+ * counts them. CLREX and the rest are the interpreter's.
+ */
+static bool system_nop(uint32_t insn)
+{
+	unsigned crm_op2 = field32(insn, 11, 5);
+
+	if (field32(insn, 4, 0) != 0x1f)
+		return false;
+	switch (field32(insn, 21, 12)) { /* L, op0, op1, CRn */
+	case 0x032:                      /* hints */
+		return crm_op2 < 2 || crm_op2 > 5;
+	case 0x033: /* barriers */
+		return (crm_op2 & 7) >= 4 && (crm_op2 & 7) <= 6;
+	default:
+		return false;
+	}
+}
+
 /* Data Processing -- Immediate, as arm64_exec_dp_imm(). */
 static bool dp_imm(Arm64Jit *j, uint32_t insn)
 {
@@ -911,6 +935,8 @@ static bool branch_sys(Arm64Jit *j, uint32_t insn)
 	}
 	if (op0 == 2) /* 010, with bits 25:24 = 00 */
 		return field32(insn, 25, 24) == 0 && conditional_branch(j, insn);
+	if (field32(insn, 25, 22) == 4) /* 1101010100 */
+		return system_nop(insn);
 	return bit32(insn, 25) && branch_register(j, insn); /* 110 */
 }
 
