@@ -35,13 +35,30 @@
  * only forgets blocks: their code stays in place until a translation
  * after a flush writes over it, so a block that is running when it is
  * forgotten (by a reset from inside it, or by a write to its page) runs
- * to its end.
+ * to its end. A drop also sets the block's chain to NULL, so that no exit
+ * linked to it enters it again; a flush forgets the blocks that link to
+ * a forgotten one with it.
  *
  * Linux x86-64 hosts only: elsewhere jit_cache_create() fails.
  */
 
 /* The host code of a block, called with the core that runs it. */
 typedef void JitCode(void *cpu);
+
+/* The most exits of a block to fixed addresses: a conditional branch. */
+#define JIT_EXITS 2
+
+/*
+ * An exit of a block to a fixed address (phase 3e.2), such as a branch to
+ * an address of its own: its code may jump to the code of the block it
+ * is linked to, instead of returning to the dispatcher. Links are data
+ * that the translator writes; no code is patched.
+ */
+typedef struct JitExit {
+	struct JitBlock *link; /* the block it goes to, or NULL */
+	struct JitBlock *from; /* the block whose exit it is */
+	uint64_t va;           /* the address it goes to */
+} JitExit;
 
 typedef struct JitBlock {
 	uint64_t pa;     /* physical address of the first instruction */
@@ -50,6 +67,13 @@ typedef struct JitBlock {
 	uint32_t count;  /* guest instructions in the block */
 	uint32_t native; /* of them, those with code of their own (tests) */
 	JitCode *code;
+	/*
+	 * Where an exit of another block enters the code: after the start
+	 * that only a call needs. NULL once the block is dropped.
+	 */
+	const void *chain;
+	const uint8_t *host; /* the bytes of its page in host memory */
+	JitExit exits[JIT_EXITS];
 	struct JitBlock *next;      /* the next block in the same hash bucket */
 	struct JitBlock *page_next; /* the next block of the same page */
 } JitBlock;
@@ -78,6 +102,8 @@ typedef struct JitCache {
 	uint64_t flushes;
 	uint64_t dropped; /* blocks dropped by writes to their pages */
 	uint64_t slow;    /* slow paths taken: the interpreter's accesses */
+	uint64_t links;   /* exits linked to a block */
+	uint64_t calls;   /* blocks that the dispatcher called */
 } JitCache;
 
 /*
@@ -105,17 +131,23 @@ void jit_cache_flush(JitCache *cache);
 JitBlock *jit_cache_find(const JitCache *cache, uint64_t pa, uint64_t va,
                          uint32_t flags);
 
-/* Start the code of a new block: e writes into the free code memory. */
-void jit_cache_begin(JitCache *cache, X64Emitter *e);
+/*
+ * Start the code of a new block: e writes into the free code memory.
+ * Returns the block that jit_cache_add() will keep, whose exits the code
+ * may read, or NULL when the table of blocks is full.
+ */
+JitBlock *jit_cache_begin(JitCache *cache, X64Emitter *e);
 
 /*
  * Keep the block whose code e wrote, from its first byte, for (pa, va,
- * flags) with count instructions, and watch the page of pa. Returns
- * NULL, and keeps nothing, when the code did not fit (e->full), the
- * table of blocks is full, or the page cannot be watched (not all of it
- * is RAM of one region).
+ * flags) with count instructions, and watch the page of pa; an exit
+ * enters the code at chain, a position in e. Its exits are not linked,
+ * their va is 0. Returns NULL, and keeps nothing, when the code did not
+ * fit (e->full), the table of blocks is full, or the page cannot be
+ * watched (not all of it is RAM of one region).
  */
 JitBlock *jit_cache_add(JitCache *cache, const X64Emitter *e, uint64_t pa,
-                        uint64_t va, uint32_t flags, uint32_t count);
+                        uint64_t va, uint32_t flags, uint32_t count,
+                        size_t chain);
 
 #endif /* SMIRROR_CPU_JIT_CACHE_H */

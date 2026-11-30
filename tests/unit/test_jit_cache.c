@@ -12,7 +12,8 @@
 
 /*
  * The JIT's cache of blocks: keys, code memory, a full cache, a flush,
- * the blocks that a write to their page drops.
+ * the blocks that a write to their page drops, what a block holds for
+ * the exits of others (phase 3e.2).
  */
 
 /* The bus of the caches: RAM from 0 to 8 MB, nothing above. */
@@ -37,16 +38,23 @@ static unsigned count_maps(void)
 	return n;
 }
 
-/* A block whose code stores value at the address it is called with. */
+/*
+ * A block whose code stores value at the address it is called with; its
+ * chain is the RET after the store. jit_cache_begin() gave the block
+ * that jit_cache_add() keeps.
+ */
 static JitBlock *add(JitCache *cache, uint64_t pa, uint64_t va, uint32_t flags,
                      int32_t value)
 {
 	X64Emitter e;
+	JitBlock *next = jit_cache_begin(cache, &e);
+	JitBlock *b;
 
-	jit_cache_begin(cache, &e);
-	x64_store_imm(&e, X64_32, X64_RDI, 0, value);
+	x64_store_imm(&e, X64_32, X64_RDI, 0, value); /* 6 bytes: C7 07 imm32 */
 	x64_ret(&e);
-	return jit_cache_add(cache, &e, pa, va, flags, 3);
+	b = jit_cache_add(cache, &e, pa, va, flags, 3, 6);
+	CHECK(b == NULL || b == next);
+	return b;
 }
 
 static EXEC_MEM_CALLER int32_t run(const JitBlock *b)
@@ -54,6 +62,15 @@ static EXEC_MEM_CALLER int32_t run(const JitBlock *b)
 	int32_t value = 0;
 
 	b->code(&value);
+	return value;
+}
+
+/* The code of b from its chain: what an exit runs. */
+static EXEC_MEM_CALLER int32_t run_chain(const JitBlock *b)
+{
+	int32_t value = 0;
+
+	((JitCode *)(uintptr_t)b->chain)(&value);
 	return value;
 }
 
@@ -176,7 +193,7 @@ static void test_code(void)
 
 	/* After a block of one byte, the next starts 15 bytes later. */
 	x64_ret(&e);
-	CHECK(jit_cache_add(cache, &e, 8, 8, 0, 1) != NULL);
+	CHECK(jit_cache_add(cache, &e, 8, 8, 0, 1, 0) != NULL);
 	CHECK_EQ(cache->used, 33);
 	jit_cache_begin(cache, &e);
 	CHECK(e.buf == cache->mem.write + 48);
@@ -212,13 +229,13 @@ static void test_full(void)
 	jit_cache_begin(cache, &e);
 	for (size_t i = 0; i + 1 < page; i++)
 		x64_ret(&e);
-	CHECK(jit_cache_add(cache, &e, 0, 0, 0, 1) != NULL);
+	CHECK(jit_cache_add(cache, &e, 0, 0, 0, 1, 0) != NULL);
 	CHECK_EQ(cache->used, page - 1);
 	jit_cache_begin(cache, &e);
 	CHECK_EQ(e.size, 0);
 	x64_ret(&e);
 	CHECK(e.full);
-	CHECK(jit_cache_add(cache, &e, 0x501000, 4, 0, 1) == NULL);
+	CHECK(jit_cache_add(cache, &e, 0x501000, 4, 0, 1, 0) == NULL);
 	CHECK(!bus_ram_watched(bus, 0x501000));
 	CHECK_EQ(cache->num_blocks, 1);
 	CHECK_EQ(cache->used, page - 1);
@@ -346,6 +363,49 @@ static void test_drop_flush(void)
 	jit_cache_destroy(cache);
 }
 
+/*
+ * jit_cache_begin() gives the block that jit_cache_add() keeps next, NULL
+ * when the table is full. A block enters its code at its chain, has the
+ * host memory of its page, and exits of its own with no link, also in a
+ * place that a block used before a flush; a drop sets its chain to NULL.
+ */
+static void test_block(void)
+{
+	JitCache *cache = jit_cache_create(bus, 4096, 2);
+	X64Emitter e;
+	JitBlock *a, *b;
+
+	CHECK(jit_cache_begin(cache, &e) == &cache->blocks[0]);
+	a = add(cache, 0x780ffc, 0xffc, 1, 7);
+	CHECK(a == &cache->blocks[0]);
+	CHECK((uintptr_t)a->chain == (uintptr_t)a->code + 6);
+	CHECK_EQ(run(a), 7);
+	CHECK_EQ(run_chain(a), 0);
+	CHECK(a->host == bus_ram_pointer(bus, 0x780000, 0x1000));
+	b = add(cache, 0x781000, 0x1000, 1, 8);
+	CHECK(b == &cache->blocks[1]);
+	CHECK(b->host == bus_ram_pointer(bus, 0x781000, 0x1000));
+	CHECK(jit_cache_begin(cache, &e) == NULL);
+	for (unsigned k = 0; k < JIT_EXITS; k++) {
+		CHECK(a->exits[k].link == NULL && a->exits[k].from == a);
+		CHECK(a->exits[k].va == 0);
+		a->exits[k] = (JitExit){.link = b, .from = b, .va = 4};
+	}
+
+	jit_cache_flush(cache);
+	CHECK(add(cache, 0x782000, 0x2000, 1, 9) == a);
+	for (unsigned k = 0; k < JIT_EXITS; k++) {
+		CHECK(a->exits[k].link == NULL && a->exits[k].from == a);
+		CHECK(a->exits[k].va == 0);
+	}
+	CHECK(add(cache, 0x782004, 0x2004, 1, 10) == b);
+	CHECK(b->chain != NULL);
+	CHECK_EQ(bus_write(bus, 0x782ffc, 4, 0), BUS_OK);
+	CHECK(a->chain == NULL && b->chain == NULL);
+	CHECK(a->code != NULL && run(a) == 9); /* the code stays */
+	jit_cache_destroy(cache);
+}
+
 int main(void)
 {
 	alarm(60); /* a mutant may loop in a chain of blocks */
@@ -358,6 +418,7 @@ int main(void)
 	RUN_TEST(test_drop);
 	RUN_TEST(test_drop_chain);
 	RUN_TEST(test_drop_flush);
+	RUN_TEST(test_block);
 	bus_destroy(bus);
 	return test_summary();
 }

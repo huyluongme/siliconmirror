@@ -61,6 +61,7 @@ static void page_written(void *ctx, uint64_t pa)
 		while (*link != b)
 			link = &(*link)->next;
 		*link = b->next;
+		b->chain = NULL; /* no exit enters it any more */
 		cache->dropped++;
 	}
 	p->blocks = NULL;
@@ -150,17 +151,21 @@ JitBlock *jit_cache_find(const JitCache *cache, uint64_t pa, uint64_t va,
 	return NULL;
 }
 
-void jit_cache_begin(JitCache *cache, X64Emitter *e)
+JitBlock *jit_cache_begin(JitCache *cache, X64Emitter *e)
 {
 	/* used <= mem.size, a multiple of the host's page size: start fits. */
 	size_t start = (cache->used + CODE_ALIGN - 1) & ~(size_t)(CODE_ALIGN - 1);
 
 	x64_init(e, cache->mem.write + start, (uintptr_t)cache->mem.run + start,
 	         cache->mem.size - start);
+	if (cache->num_blocks == cache->max_blocks)
+		return NULL;
+	return &cache->blocks[cache->num_blocks];
 }
 
 JitBlock *jit_cache_add(JitCache *cache, const X64Emitter *e, uint64_t pa,
-                        uint64_t va, uint32_t flags, uint32_t count)
+                        uint64_t va, uint32_t flags, uint32_t count,
+                        size_t chain)
 {
 	JitBlock *b, **bucket;
 	JitPage *page;
@@ -185,9 +190,14 @@ JitBlock *jit_cache_add(JitCache *cache, const X64Emitter *e, uint64_t pa,
 		.flags = flags,
 		.count = count,
 		.code = (JitCode *)e->run_base,
+		.chain = (const void *)(e->run_base + chain),
+		/* RAM of one region, as bus_watch_ram() found */
+		.host = bus_ram_pointer(cache->bus, pa & ~PAGE_MASK, BUS_PAGE_SIZE),
 		.next = *bucket,
 		.page_next = page->blocks,
 	};
+	for (unsigned k = 0; k < JIT_EXITS; k++)
+		b->exits[k].from = b;
 	*bucket = b;
 	page->blocks = b;
 	cache->used = (size_t)(e->buf - cache->mem.write) + e->pos;

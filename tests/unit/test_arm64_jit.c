@@ -1035,9 +1035,9 @@ static const InsnClass classes[] = {
 	{"barriers, CLREX", 0xfffff01f, 0xd503301f, false, true},
 	{"hints, barriers, any Rt", 0xffffe000, 0xd5032000, false, true},
 	/*
-	 * Their fields with L 1, and with bits 31:22 1101011100 (branch
-	 * register opc 1000, op2 not 11111): UNDEFINED, never a NOP.
-	 */
+     * Their fields with L 1, and with bits 31:22 1101011100 (branch
+     * register opc 1000, op2 not 11111): UNDEFINED, never a NOP.
+     */
 	{"hints, barriers with L 1", 0xffffe01f, 0xd523201f, false, true},
 	{"hints, barriers with bit 25", 0xffffe01f, 0xd703201f, false, true},
 	/* MRS, mostly UNDEFINED; test_system_mid() reads registers. */
@@ -2007,6 +2007,513 @@ static void test_ldst_blocks(void)
 	pair_free(&p);
 }
 
+/*
+ * Chaining (performance phase 3e.2): an exit of a block to a fixed
+ * address goes on to the block that it is linked to, without the
+ * dispatcher, while that block is the one the dispatcher would find.
+ */
+
+/* One turn of n instructions on both sides; compares them after it. */
+static MachineStop turn(Pair *p, uint64_t n, int line)
+{
+	MachineStop a = machine_run(p->interp.m, n);
+	MachineStop b = machine_run(p->jit.m, n);
+
+	if (a != b) {
+		fprintf(stderr, "line %d: stops %d / %d\n", line, (int)a, (int)b);
+		test_failures++;
+	}
+	same(p, line);
+	return a;
+}
+
+#define TURN(p, n) turn(p, n, __LINE__)
+
+/*
+ * The loop: the block at CODE + 4 goes to the loop's block at CODE + 8,
+ * which goes to itself until the loop ends, then to the block of the WFI,
+ * which would go on past its 64 instructions. An exit is linked when it
+ * is first taken; the dispatcher calls the loop's block twice, before
+ * and after its exit to itself is linked, and each other block once.
+ */
+static void test_chain_loop(void)
+{
+	const JitBlock *a, *b, *w;
+	Pair p;
+
+	PAIR_INIT(&p, 1, loop);
+	CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+	a = block(&p, CODE + 4);
+	b = block(&p, CODE + 8);
+	w = block(&p, CODE + 20);
+	CHECK(a != NULL && b != NULL && w != NULL);
+	if (a != NULL && b != NULL && w != NULL) {
+		CHECK(a->exits[0].va == CODE + 8 && a->exits[0].link == b);
+		CHECK(a->exits[1].va == CODE + 20 && a->exits[1].link == NULL);
+		CHECK(b->exits[0].va == CODE + 8 && b->exits[0].link == b);
+		CHECK(b->exits[1].va == CODE + 20 && b->exits[1].link == w);
+		CHECK(w->exits[0].va == CODE + 20 + 4 * 64);
+		CHECK(w->exits[0].link == NULL && w->exits[1].va == 0);
+	}
+	CHECK_EQ(p.jit.jit->links, 3);
+	CHECK_EQ(p.jit.jit->calls, 4);
+	CHECK(p.jit.c[0]->jit_exit == NULL);
+	pair_free(&p);
+}
+
+/* A loop of one block of three instructions that goes to itself. */
+static const uint32_t room[] = {
+	ADD_X0,     /* add x0, x0, #1 */
+	ADD_X0,     /* 1: add x0, x0, #1 */
+	0x91000421, /* add x1, x1, #1 */
+	0x17fffffe, /* b 1b */
+};
+
+/*
+ * A block that an exit enters runs only when the turn has room for all
+ * of it, as one that the dispatcher calls: in turns of every length the
+ * sides stay alike. In a turn of 3 * k instructions from the loop, the
+ * dispatcher calls its block once, which goes to itself k - 1 times.
+ */
+static void test_chain_room(void)
+{
+	Pair p;
+
+	for (uint64_t n = 1; n <= 70; n++) {
+		PAIR_INIT(&p, 1, room);
+		for (int i = 0; i < 12; i++)
+			TURN(&p, n);
+		pair_free(&p);
+	}
+
+	PAIR_INIT(&p, 1, room);
+	/* The interpreter's ADD, the block called twice: linked between. */
+	TURN(&p, 7);
+	CHECK_EQ(p.jit.jit->calls, 2);
+	CHECK_EQ(p.jit.jit->links, 1);
+	CHECK_EQ(p.jit.c[0]->pc, CODE + 4);
+	for (uint64_t k = 1; k <= 5; k++) {
+		TURN(&p, 3 * k);
+		CHECK_EQ(p.jit.jit->calls, 2 + k);
+	}
+	CHECK_EQ(p.jit.c[0]->x[1], 2 + 15);
+	CHECK_EQ(p.jit.jit->links, 1);
+	pair_free(&p);
+}
+
+/*
+ * A store to the probe raises the IRQ in the middle of a loop whose
+ * blocks go to each other: the block stops after it, and the dispatcher
+ * takes the interrupt before the next instruction, as the interpreter.
+ */
+static const uint32_t irq_chain[] = {
+	X9_PROBE,   /* movz x9, #0x1000, lsl #16 */
+	0x52800021, /* mov w1, #1 */
+	0xd50342ff, /* msr daifclr, #2 */
+	0xd2800282, /* mov x2, #20 */
+	ADD_X5,     /* 1: add x5, x5, #1 */
+	0xd1000442, /* sub x2, x2, #1 */
+	0xf100285f, /* cmp x2, #10 */
+	0x54000041, /* b.ne 2f */
+	0xb9000521, /* str w1, [x9, #4] */
+	0xb5ffff62, /* 2: cbnz x2, 1b */
+	WFI,        /* wfi */
+};
+
+static void test_chain_irq(void)
+{
+	Pair p;
+
+	for (int run = 0; run < 2; run++) {
+		PAIR_INIT(&p, 1, irq_chain);
+		CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[6], 10);
+		CHECK_EQ(p.jit.c[0]->x[11], 1);
+		CHECK_EQ(p.jit.c[0]->x[5], 20);
+		if (run == 1)
+			CHECK_EQ(p.jit.jit->links, 5);
+		pair_free(&p);
+	}
+}
+
+/*
+ * The loop goes to f, in the next page, through a B whose exit is linked
+ * to f's block. Halfway, a store from the loop's page writes a new ADD at
+ * f: f's block is dropped, so the B goes to the dispatcher, which
+ * translates f again and links the exit to the new block.
+ */
+#define F_PAGE (CODE + 0x1000)
+
+static const uint32_t drop_loop[] = {
+	0xd2a00103, /* movz x3, #0x8, lsl #16 */
+	0xf2820003, /* movk x3, #0x1000: f */
+	0x18000122, /* ldr w2, 4f */
+	0xd2800141, /* mov x1, #10 */
+	0x140003fc, /* 1: b f */
+	0xd1000421, /* 2: sub x1, x1, #1 */
+	0xf100143f, /* cmp x1, #5 */
+	0x54000041, /* b.ne 3f */
+	0xb9000062, /* str w2, [x3] */
+	0xb5ffff61, /* 3: cbnz x1, 1b */
+	WFI,        /* wfi */
+	0x91019000, /* 4: add x0, x0, #100 */
+};
+
+static const uint32_t drop_f[] = {
+	ADD_X0,     /* f: add x0, x0, #1 */
+	0x17fffc04, /* b 2b */
+};
+
+static void test_chain_drop(void)
+{
+	Pair p;
+
+	for (int run = 0; run < 2; run++) {
+		const JitBlock *b, *f;
+
+		PAIR_INIT(&p, 1, drop_loop);
+		BOTH(&p, s, put(s, F_PAGE, drop_f, ARRAY_SIZE(drop_f)));
+		CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[0], 5 + 5 * 100);
+		b = block(&p, CODE + 16);
+		f = block(&p, F_PAGE);
+		CHECK(b != NULL && f != NULL && b->exits[0].link == f);
+		if (run == 1)
+			CHECK_EQ(p.jit.jit->dropped, 2); /* f's, and the B's after f */
+		pair_free(&p);
+	}
+}
+
+/*
+ * An exit to another page goes on to its block only while the core's
+ * fetch page cache maps the target's page as for that block: the VA of
+ * the entry, its Exception level, the block's page. The entry of T's
+ * page is written as a fetch that translated T would leave it
+ * (arm64_page_fill(); the MMU is off): T's block comes from Y, while T
+ * itself, where the interpreter fetches without that entry, holds other
+ * code. A and T's block go to each other. Between turns, the entry
+ * changes, and A, linked to Y's block, must go where the interpreter
+ * goes; on two cores that map T each its own way, the links are shared.
+ * T is the next page, or page 0x7e: its number has no bit in common
+ * with A's, and its entry in a page cache (0x3e) all six bits of the
+ * index.
+ */
+#define PG_T (CODE + 0x1000)      /* the next page */
+#define PG_T2 (CODE - 0x2000)     /* page 0x7e, under A's page 0x80 */
+#define PG_Y (CODE + 0x3000)      /* its code adds 1 */
+#define PG_Z (CODE + 0x4000)      /* adds 1000 */
+#define PG_FAR(t) ((t) + 0x40000) /* the same entry of a page cache as t */
+
+/* B at from, to to. */
+static uint32_t b_to(uint64_t from, uint64_t to)
+{
+	return 0x14000000 | (uint32_t)(((to - from) >> 2) & 0x3ffffff);
+}
+
+/* The fetch page cache of core on both sides: va at el gives pa. */
+static void map_fetch(Pair *p, unsigned core, uint64_t va, unsigned el,
+                      uint64_t pa)
+{
+	BOTH(p, s,
+	     CHECK(arm64_page_fill(s->c[core], ARM64_PAGE_FETCH, va, el, pa,
+	                           0xff) != NULL));
+}
+
+/*
+ * A, at CODE, adds 1 to x1 and goes to T, at t; the code at T, Y and Z,
+ * which runs at t, adds 100, 1 and 1000 to x0 and goes back to A.
+ */
+static void pages_init(Pair *p, unsigned cores, uint64_t t)
+{
+	static const uint32_t adds[] = {0x91019000 /* add x0, x0, #100 */, ADD_X0,
+	                                0x910fa000 /* add x0, x0, #1000 */};
+	const uint64_t pas[] = {t, PG_Y, PG_Z};
+	const uint32_t a[] = {0x91000421 /* add x1, x1, #1 */, b_to(CODE + 4, t)};
+
+	pair_init(p, cores, a, ARRAY_SIZE(a), 1 << 20, 1024);
+	for (int i = 0; i < 3; i++) {
+		const uint32_t code[] = {adds[i], b_to(t + 4, CODE)};
+
+		BOTH(p, s, put(s, pas[i], code, ARRAY_SIZE(code)));
+	}
+}
+
+static void test_chain_pages(void)
+{
+	static const uint64_t added[] = {1, 100, 100, 1000, 100};
+	static const uint64_t ts[] = {PG_T, PG_T2};
+	uint64_t x0;
+	Pair p;
+
+	for (int run = 0; run < 10; run++) {
+		uint64_t t = ts[run / 5];
+		const JitBlock *a, *y;
+		uint64_t calls;
+
+		pages_init(&p, 1, t);
+		map_fetch(&p, 0, t, 3, PG_Y);
+		TURN(&p, 41);
+		a = block(&p, CODE);
+		y = jit_cache_find(p.jit.jit, PG_Y, t, ARM64_JIT_FLAGS(3, 1));
+		CHECK(a != NULL && y != NULL && a->exits[0].link == y);
+		CHECK_EQ(p.jit.jit->links, 3);
+		CHECK_EQ(p.jit.jit->calls, 4);
+		switch (run % 5) {
+		case 1: /* another page in T's entry */
+			map_fetch(&p, 0, PG_FAR(t), 3, PG_Y);
+			break;
+		case 2: /* T's page at another Exception level */
+			map_fetch(&p, 0, t, 2, PG_Y);
+			break;
+		case 3: /* T's page mapped to another page */
+			map_fetch(&p, 0, t, 3, PG_Z);
+			break;
+		case 4: /* emptied, as by a TLBI */
+			BOTH(&p, s, arm64_tlb_flush(s->c[0]));
+			break;
+		}
+		BOTH(&p, s, s->c[0]->pc = CODE);
+		x0 = p.jit.c[0]->x[0];
+		calls = p.jit.jit->calls;
+		TURN(&p, 4);
+		CHECK_EQ(p.jit.c[0]->x[0] - x0, added[run % 5]);
+		CHECK_EQ(p.jit.jit->calls - calls, run % 5 == 0 ? 1 : 2);
+		pair_free(&p);
+	}
+
+	/*
+	 * Core 1 maps T to Y, core 0 to T's own page; each core runs a slice
+	 * in turn.
+	 */
+	pages_init(&p, 2, PG_T);
+	map_fetch(&p, 1, PG_T, 3, PG_Y);
+	for (int i = 0; i < 6; i++)
+		TURN(&p, 2345);
+	/* As many T as A, or one less; core 0 adds 100s, core 1 1s. */
+	x0 = p.jit.c[0]->x[0] / 100;
+	CHECK(p.jit.c[0]->x[0] % 100 == 0 && x0 > 0);
+	CHECK(x0 <= p.jit.c[0]->x[1] && x0 + 1 >= p.jit.c[0]->x[1]);
+	x0 = p.jit.c[1]->x[0];
+	CHECK(x0 > 0 && x0 <= p.jit.c[1]->x[1] && x0 + 1 >= p.jit.c[1]->x[1]);
+	CHECK(p.jit.jit->links > 4); /* each core links A to its own block */
+	pair_free(&p);
+}
+
+/*
+ * An exit that left without a link is linked to the next block that the
+ * dispatcher finds only when that is the exit's block: at its address,
+ * for the same flags, in the same page for an exit within its page. The
+ * B at CODE + 4 leaves at the end of a turn; before the next, the PC, the
+ * flags or the page of the code change, and the block found then must
+ * not be linked: back to the first state, the B goes to 1f.
+ */
+#define LK_T (CODE + 0x80c)  /* past half a page: its bit 11 differs */
+#define LK_Y (CODE + 0x1000) /* the next page */
+
+static const uint32_t lk_code[] = {
+	0x91000421, /* add x1, x1, #1 */
+	0x14000202, /* b 1f */
+	0x91000442, /* add x2, x2, #1 */
+	WFI,        /* wfi */
+};
+static const uint32_t lk_t[] = {
+	0x910003e3, /* 1: mov x3, sp */
+	ADD_X0,     /* add x0, x0, #1 */
+	WFI,        /* wfi */
+};
+static const uint32_t lk_y[] = {0x91019000 /* add x0, x0, #100 */, WFI};
+
+static void test_chain_link(void)
+{
+	Pair p;
+
+	for (int run = 0; run < 4; run++) {
+		const JitBlock *a;
+
+		PAIR_INIT(&p, 1, lk_code);
+		BOTH(&p, s, put(s, LK_T, lk_t, ARRAY_SIZE(lk_t)));
+		BOTH(&p, s, put(s, LK_Y + (LK_T & 0xfff), lk_y, ARRAY_SIZE(lk_y)));
+		BOTH(&p, s, s->c[0]->sp_el[0] = 0x1000);
+		BOTH(&p, s, s->c[0]->sp_el[3] = 0x3000);
+		TURN(&p, 1); /* the interpreter's ADD fills the page cache */
+		TURN(&p, 1); /* the B's block leaves by its exit, not linked */
+		a = block(&p, CODE + 4);
+		CHECK(a != NULL && p.jit.c[0]->jit_exit == &a->exits[0]);
+		switch (run) {
+		case 1: /* another address */
+			BOTH(&p, s, s->c[0]->pc = CODE + 8);
+			break;
+		case 2: /* other flags */
+			BOTH(&p, s, s->c[0]->sp_sel = false);
+			break;
+		case 3: /* another page */
+			map_fetch(&p, 0, CODE, 3, LK_Y);
+			break;
+		}
+		CHECK_EQ(TURN(&p, 200), MACHINE_STOP_IDLE);
+		CHECK(p.jit.c[0]->jit_exit == NULL);
+		if (a != NULL) {
+			CHECK(a->exits[0].link == (run == 0 ? block(&p, LK_T) : NULL));
+			CHECK(run == 0 || a->exits[0].link == NULL);
+		}
+		CHECK_EQ(p.jit.jit->links, run == 0 ? 1 : 0);
+
+		BOTH(&p, s, s->c[0]->sp_sel = true);
+		map_fetch(&p, 0, CODE, 3, CODE);
+		resume(&p, 0, CODE + 4);
+		CHECK_EQ(TURN(&p, 200), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[3], 0x3000);
+		CHECK_EQ(p.jit.jit->links, 1);
+		pair_free(&p);
+	}
+}
+
+/*
+ * A block that ends at the end of its page, or after 64 instructions,
+ * goes on to the next instruction through an exit, also to another
+ * page. The last instruction of such a block may be the interpreter's:
+ * when it raises an exception, the block ends without its exit.
+ */
+static const uint32_t fall_loop[] = {
+	ADD_X0,     /* 1: add x0, x0, #1, at 0x80ff0 */
+	ADD_X0,     /* add x0, x0, #1 */
+	ADD_X0,     /* add x0, x0, #1 */
+	ADD_X0,     /* add x0, x0, #1 */
+	0xd1000421, /* sub x1, x1, #1, at 0x81000 */
+	0xb5ffff61, /* cbnz x1, 1b */
+	WFI,        /* wfi */
+};
+static const uint32_t fall_udf[] = {
+	ADD_X0, /* at 0x80ff4 */
+	ADD_X0, /* add x0, x0, #1 */
+	UDF,    /* udf #0, the last of the page */
+	ADD_X0, /* add x0, x0, #1 */
+	WFI,    /* wfi */
+};
+
+/*
+ * Both exits of the CBZ at the end of the page go to other pages. The
+ * fetch page cache maps the page first, so that the first fetch makes a
+ * block rather than leaving it to the interpreter.
+ */
+static const uint32_t fall_cbz[] = {
+	0xb4008022, /* cbz x2, 0x82000, at 0x80ffc */
+	ADD_X0,     /* add x0, x0, #1 */
+	WFI,        /* wfi */
+};
+static const uint32_t fall_far[] = {
+	0x91019000, /* add x0, x0, #100, at 0x82000 */
+	WFI,        /* wfi */
+};
+
+static void test_chain_fall(void)
+{
+	uint32_t adds[101];
+	Pair p;
+
+	for (int run = 0; run < 2; run++) {
+		const JitBlock *q, *s2;
+
+		PAIR_INIT(&p, 1, fall_loop);
+		BOTH(&p, s, put(s, 0x80ff0, fall_loop, ARRAY_SIZE(fall_loop)));
+		BOTH(&p, s, s->c[0]->pc = 0x80ff0);
+		BOTH(&p, s, s->c[0]->x[1] = 5);
+		CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[0], 20);
+		q = block(&p, 0x80ff0);
+		s2 = block(&p, 0x81000);
+		CHECK(q != NULL && s2 != NULL && q->exits[0].va == 0x81000);
+		CHECK(q != NULL && q->exits[0].link == s2);
+		if (run == 1)
+			CHECK_EQ(p.jit.jit->links, 4);
+		pair_free(&p);
+	}
+
+	for (unsigned i = 0; i < 100; i++)
+		adds[i] = ADD_X0;
+	adds[100] = WFI;
+	PAIR_INIT(&p, 1, adds);
+	CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+	CHECK_EQ(p.jit.c[0]->x[0], 100);
+	CHECK(block(&p, CODE + 4) != NULL &&
+	      block(&p, CODE + 4)->exits[0].va == CODE + 260 &&
+	      block(&p, CODE + 4)->exits[0].link == block(&p, CODE + 260));
+	pair_free(&p);
+
+	for (int run = 0; run < 2; run++) {
+		PAIR_INIT(&p, 1, fall_udf);
+		BOTH(&p, s, put(s, 0x80ff4, fall_udf, ARRAY_SIZE(fall_udf)));
+		BOTH(&p, s, s->c[0]->pc = 0x80ff4);
+		CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[8], 1);
+		CHECK_EQ(p.jit.c[0]->x[0], 3);
+		pair_free(&p);
+	}
+
+	for (int run = 0; run < 4; run++) {
+		const JitBlock *q;
+
+		PAIR_INIT(&p, 1, fall_cbz);
+		BOTH(&p, s, put(s, 0x80ffc, fall_cbz, ARRAY_SIZE(fall_cbz)));
+		BOTH(&p, s, put(s, 0x82000, fall_far, ARRAY_SIZE(fall_far)));
+		map_fetch(&p, 0, CODE, 3, CODE);
+		BOTH(&p, s, s->c[0]->pc = 0x80ffc);
+		BOTH(&p, s, s->c[0]->x[2] = (uint64_t)(run & 1));
+		CHECK_EQ(run & 2 ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[0], run & 1 ? 1 : 100);
+		q = block(&p, 0x80ffc);
+		CHECK(q != NULL && q->exits[0].va == 0x82000 &&
+		      q->exits[1].va == 0x81000);
+		pair_free(&p);
+	}
+
+	/*
+	 * The last instruction of a block that falls to the next page
+	 * overflows, which sets x86's OF: the block still has one exit.
+	 */
+	for (int run = 0; run < 2; run++) {
+		const JitBlock *q;
+
+		PAIR_INIT(&p, 1, adds);
+		BOTH(&p, s, put(s, 0x80ff8, adds, 3));
+		BOTH(&p, s, put(s, 0x81004, &(uint32_t){WFI}, 1));
+		map_fetch(&p, 0, CODE, 3, CODE);
+		BOTH(&p, s, s->c[0]->pc = 0x80ff8);
+		BOTH(&p, s, s->c[0]->x[0] = INT64_MAX - 1);
+		CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[0], (uint64_t)INT64_MAX + 2);
+		q = block(&p, 0x80ff8);
+		CHECK(q != NULL && q->count == 2 && q->exits[0].va == 0x81000 &&
+		      q->exits[1].va == 0);
+		pair_free(&p);
+	}
+}
+
+/*
+ * A cache of one or two blocks, emptied at most translations: an exit
+ * that left without a link while its block was forgotten is linked
+ * only as its place holds then (a new block, or the old one, unused).
+ */
+static void test_chain_flush(void)
+{
+	static const uint64_t links[] = {1, 3};
+	Pair p;
+
+	for (int run = 0; run < 4; run++) {
+		size_t blocks = 1 + (run & 1);
+
+		pair_init(&p, 1, loop, ARRAY_SIZE(loop), 1 << 20, blocks);
+		CHECK_EQ(run < 2 ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[0], 300);
+		CHECK_EQ(p.jit.m->insns, 303);
+		if (run < 2) {
+			CHECK_EQ(p.jit.jit->flushes, 3 - blocks);
+			CHECK_EQ(p.jit.jit->links, links[run]);
+		}
+		pair_free(&p);
+	}
+}
+
 int main(void)
 {
 	alarm(60); /* a mutant may loop in translated code */
@@ -2035,6 +2542,14 @@ int main(void)
 	RUN_TEST(test_fast_path);
 	RUN_TEST(test_watched_store);
 	RUN_TEST(test_ldst_blocks);
+	RUN_TEST(test_chain_loop);
+	RUN_TEST(test_chain_room);
+	RUN_TEST(test_chain_irq);
+	RUN_TEST(test_chain_drop);
+	RUN_TEST(test_chain_pages);
+	RUN_TEST(test_chain_link);
+	RUN_TEST(test_chain_fall);
+	RUN_TEST(test_chain_flush);
 	return test_summary();
 }
 

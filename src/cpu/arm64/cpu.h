@@ -476,6 +476,15 @@ typedef struct Arm64Cpu {
 	 * TLB empties these too (see internal.h).
 	 */
 	Arm64Page pages[ARM64_PAGE_KINDS][ARM64_PAGE_ENTRIES];
+
+	/*
+	 * The JIT (jit.c): the turn's limit of Cpu.executed, which a block
+	 * that another block's exit enters checks it has room before; and
+	 * the exit by which the last block left without a link, for the
+	 * dispatcher to link to the next block it finds, or NULL.
+	 */
+	uint64_t jit_limit;
+	struct JitExit *jit_exit;
 } Arm64Cpu;
 
 /*

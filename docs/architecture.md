@@ -254,7 +254,9 @@ code. Its guest-independent parts live in `src/cpu/jit/`:
   write that the bus makes to a watched page (`bus_write()`,
   `bus_write_block()`: a device's DMA, a loader, a core's slow path)
   drops the page's blocks. The page is watched again when a block of it
-  is translated again.
+  is translated again. A block also keeps where an exit of another
+  block enters its code, NULL once dropped, and its own exits' links
+  (phase 3e.2).
 
 The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
 `-jit on` turns on (`Arm64Config.jit`; off by default):
@@ -284,6 +286,25 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
   before each call of the interpreter and at its end. A branch to an
   address of its own has code of its own only when TBI could not change
   its target; a branch to a register calls `arm64_branch_addr()`.
+- Chaining (phase 3e.2). A block that ends with a branch to an address
+  of its own, or that goes on past its last instruction (at the end of
+  its page, or after 64), has an exit for each address it may go to
+  (`JitBlock.exits`, two for a conditional branch). An exit stores the
+  PC, counts, and jumps into the code of the block it is linked to,
+  past the start that only a call needs (`JitBlock.chain`), when that
+  block is the one the dispatcher would find: still kept (a drop sets
+  its chain to NULL) and, for a target in another page, in the page
+  that the core's fetch page cache maps the target's page to, at the
+  block's Exception level (three compares; within a page no check is
+  needed, since nothing before an exit changes that cache). Else the
+  exit records itself in the core (`Arm64Cpu.jit_exit`) and returns;
+  the dispatcher links it to the next block it finds when that block
+  is the exit's: at its address, for the same flags, and, for an exit
+  within its page, in the same page. Links are data; no code is
+  patched. A block that an exit enters first checks that the turn has
+  room for it (`Arm64Cpu.jit_limit`), else returns. `JitCache.links`
+  and `JitCache.calls` count the links made and the blocks that the
+  dispatcher calls.
 - A load or a store has a fast path in the block and a slow path out of
   line. The fast path reads or writes host memory when the interpreter's
   own page cache (`Arm64Cpu.pages`) holds the page for this kind of
@@ -298,10 +319,12 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
 - Virtual time stays exact: a block runs only when the turn has room for
   all of it (else the interpreter steps), each instruction counts in
   `Cpu.executed` as it ends, interrupts are looked for before each
-  block, and a block stops after an instruction that changed the core's
-  interrupt inputs (an MMIO access can), raised an exception, stopped
-  the core or the machine. Within a block nothing else that decides
-  whether an interrupt is taken can change.
+  block that the dispatcher calls, and a block stops after an
+  instruction that changed the core's interrupt inputs (an MMIO access
+  can), raised an exception, stopped the core or the machine. Within a
+  block, and in a chain of blocks, nothing else that decides whether an
+  interrupt is taken can change: only System instructions, exceptions
+  and ERET change it, and they end a block without an exit.
 - Code that is written is seen at the next instruction, as in the
   interpreter. The cores' write page caches hold no watched page, so
   their writes to code go through the bus: translating a block drops

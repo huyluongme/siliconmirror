@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "cpu/arm64/internal.h"
+#include "cpu/jit/cache.h"
 #include "cpu/jit/x64.h"
 
 /*
@@ -25,7 +26,9 @@
  * Arm64Cpu.pc and Cpu.executed are written only where they are read: an
  * instruction with code of its own leaves them to the block, which
  * stores the PC and counts the instructions before it calls the
- * interpreter and at its end. A branch stores the PC it goes to itself.
+ * interpreter and at its end. A branch to a register stores the PC it
+ * goes to itself; a branch to an address of its own leaves it to the
+ * block's exits (phase 3e.2), which store it.
  */
 
 /* A field of Arm64Cpu, as a displacement from RBX. */
@@ -72,8 +75,17 @@ typedef struct Arm64Jit {
 	unsigned el;
 	int32_t sp;       /* the stack pointer's displacement from RBX */
 	uint64_t pc;      /* the address of the instruction being translated */
-	bool pc_set;      /* a branch stored the PC; false before */
+	bool pc_set;      /* a branch to a register stored the PC */
 	unsigned pending; /* instructions before this one not counted yet */
+	/*
+	 * A branch to an address of its own: after its code, the PC goes to
+	 * exit_va[0]; for a conditional branch (num_exits 2), to exit_va[1],
+	 * the next instruction, when the x86 condition exit_skip holds. 0
+	 * exits before.
+	 */
+	unsigned num_exits;
+	uint64_t exit_va[JIT_EXITS];
+	X64Cond exit_skip;
 	Arm64JitSlow slow[ARM64_JIT_BLOCK_MAX]; /* the slow paths, in order */
 	unsigned num_slow;
 } Arm64Jit;
@@ -81,8 +93,9 @@ typedef struct Arm64Jit {
 /*
  * From jit_insn.c: write the code of insn, the instruction at j->pc,
  * after which the block has nothing to do but count it; the code of a
- * branch also stores the PC, and sets j->pc_set; the code of a load or a
- * store adds its slow path to j->slow. Returns false, having
+ * branch to a register also stores the PC, and sets j->pc_set; that of a
+ * branch to an address of its own sets j's exits instead; the code of a
+ * load or a store adds its slow path to j->slow. Returns false, having
  * written nothing, when the interpreter has to execute insn: an
  * instruction that jit_insn.c does not translate, or an encoding that is
  * UNDEFINED.

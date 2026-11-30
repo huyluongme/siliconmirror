@@ -40,7 +40,9 @@
  * TCR_ELx.TBI says, which may change while a block is kept. A branch to
  * an address of its own (PC-relative) has code of its own when the tag
  * would not change the target, whatever TBI is; the others are left to
- * the interpreter. A branch to a register calls arm64_branch_addr().
+ * the interpreter; it leaves the PC to the block's exits, which may go
+ * on to the next block (jit.c, phase 3e.2). A branch to a register calls
+ * arm64_branch_addr() and stores the PC.
  */
 
 #include "cpu/arm64/jit.h"
@@ -728,26 +730,26 @@ static bool dp_3source(Arm64Jit *j, uint32_t insn)
 	return true;
 }
 
-/* Arm64Cpu.pc = value. Flags are kept. */
-static void store_pc(Arm64Jit *j, uint64_t value)
+/*
+ * The end of a branch to target: the block's exit stores the PC (jit.c).
+ */
+static void branch_to(Arm64Jit *j, uint64_t target)
 {
-	store_const(j, OFF(pc), value);
-	j->pc_set = true;
+	j->exit_va[0] = target;
+	j->num_exits = 1;
 }
 
 /*
  * The end of a conditional branch to target, whose condition the x86
  * flags hold: the PC is the next instruction's when skip holds, else
- * target.
+ * target. The block's exits test skip and store the PC (jit.c).
  */
 static void branch_unless(Arm64Jit *j, X64Cond skip, uint64_t target)
 {
-	X64Label next;
-
-	store_pc(j, j->pc + 4);
-	next = x64_jcc(j->e, skip);
-	store_pc(j, target);
-	x64_bind(j->e, next);
+	j->exit_va[0] = target;
+	j->exit_va[1] = j->pc + 4;
+	j->exit_skip = skip;
+	j->num_exits = 2;
 }
 
 /*
@@ -774,7 +776,7 @@ static bool branch_imm(Arm64Jit *j, uint32_t insn)
 		return false;
 	if (bit32(insn, 31)) /* BL */
 		store_const(j, x_off(30), j->pc + 4);
-	store_pc(j, target);
+	branch_to(j, target);
 	return true;
 }
 

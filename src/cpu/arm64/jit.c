@@ -2,10 +2,10 @@
 /* Copyright (C) 2026 Huy Luong Duc */
 
 /*
- * The JIT of the AArch64 model, phase 3a (docs/architecture.md, "The
- * JIT"): blocks of guest code and run() of a core that has a JIT cache.
- * The interpreter stays the specification: a core executes the same
- * instructions in the same virtual time with the JIT as without it.
+ * The JIT of the AArch64 model, phases 3a and 3e (docs/architecture.md,
+ * "The JIT"): blocks of guest code and run() of a core that has a JIT
+ * cache. The interpreter stays the specification: a core executes the
+ * same instructions in the same virtual time with the JIT as without it.
  *
  * A block starts at the PC and holds the instructions after it in the
  * same 4KB page, at most BLOCK_MAX of them. It ends after an instruction
@@ -45,6 +45,27 @@
  * instructions: the next block is found, or translated, from what RAM
  * holds then.
  *
+ * Chaining (phase 3e.2). A block that ends with a branch to an address
+ * of its own (B, BL, B.cond, CBZ, CBNZ, TBZ and TBNZ with code of their
+ * own), or that goes on past its last instruction (at the end of its
+ * page, or after BLOCK_MAX), has an exit for each address it may go to.
+ * An exit stores the PC and counts, then jumps into the code of the
+ * block that it is linked to, past the start that only a call needs,
+ * when that block is the one find_block() would give (emit_exit()); else
+ * it records itself in the core and returns, and the dispatcher links it
+ * to the next block it finds, if that is the exit's (link_exit()). Each
+ * check that the dispatcher makes before a block holds in a chain too:
+ *  - room in the turn: a block that an exit enters checks it first, and
+ *    returns when the turn has no room for it;
+ *  - the interrupt decision: it depends on the interrupt inputs, which
+ *    only a device changes (the block stops, see below), and on what
+ *    only System instructions, exceptions and ERET change, which end a
+ *    block without an exit;
+ *  - a PC aligned and PSTATE.IL clear: a branch to an address of its own
+ *    keeps them; a running core and machine: a block stops otherwise.
+ * Linking translated blocks so that one goes on to the next without the
+ * dispatcher is common in dynamic binary translators (general knowledge).
+ *
  * Virtual time stays exact:
  *  - a block runs only when the turn has room for all its instructions,
  *    else the interpreter steps them one by one;
@@ -53,7 +74,8 @@
  *    wherever something can read it: code of its own, which cannot,
  *    counts in a sum before the next call of the interpreter;
  *  - the interpreter looks for an interrupt to take before each
- *    instruction, the JIT before each block. Whether an interrupt is
+ *    instruction, the JIT before each block that the dispatcher calls
+ *    (and the chain that follows it). Whether an interrupt is
  *    taken depends on the core's interrupt inputs, HCR_EL2, SCR_EL3,
  *    PSTATE.DAIF and the Exception level (interrupt.c); within a block
  *    only the inputs can change, through a device that an MMIO access
@@ -179,23 +201,99 @@ static void emit_slow(X64Emitter *e, const Arm64JitSlow *s, size_t exit)
 }
 
 /*
- * The code of a block of count instructions at the PC of c, a function of
- * the System V AMD64 ABI that takes the core: for each instruction, the
- * code of its own that jit_insn.c gives, else block_step(core, insn) and
- * a return when it gives 0. RBX holds the core and R12 block_step(),
- * callee-saved (ABI 3.2.1); three pushes after the return address leave
- * RSP at a multiple of 16 for the calls (3.2.2). Returns how many
- * instructions have code of their own.
+ * The jumps of an exit to its unlinked path: no link; for a target in
+ * another page, the VA, the Exception level and the host memory of the
+ * fetch page cache's entry; the linked block dropped.
  */
-static unsigned emit_block(X64Emitter *e, const Arm64Cpu *c,
-                           const uint32_t *insns, unsigned count)
+#define UNLINKED_JUMPS 5
+
+/* The displacement from RBX of the fetch page cache's entry for va. */
+static int32_t fetch_entry(uint64_t va)
 {
-	X64Label exits[BLOCK_MAX];
-	unsigned num_exits = 0, native = 0, pending = 0;
+	size_t i = ARM64_PAGE_FETCH * ARM64_PAGE_ENTRIES +
+	           ((va >> 12) & (ARM64_PAGE_ENTRIES - 1));
+
+	return ARM64_JIT_OFF(pages) + (int32_t)(i * sizeof(Arm64Page));
+}
+
+/*
+ * Exit k of the block b, at block_va at Exception level el, to va, after
+ * the code of its instructions: store the PC, count the pending
+ * instructions, then jump into the code of the block that the exit is
+ * linked to (its chain) when that block is still kept and, for va in
+ * another page than block_va, when the fetch page cache still maps va's
+ * page at el to the block's page, as find_block() looks it up; else to
+ * an unlinked path, with RCX holding the exit. link_exit() checks the
+ * rest once, when it links the exit.
+ */
+static void emit_exit(X64Emitter *e, JitBlock *b, unsigned k, uint64_t block_va,
+                      unsigned el, uint64_t va, unsigned pending,
+                      X64Label *unlinked, unsigned *num_unlinked)
+{
+	x64_mov_ri(e, X64_RAX, va);
+	x64_store(e, X64_64, X64_RBX, ARM64_JIT_OFF(pc), X64_RAX);
+	if (pending != 0)
+		x64_alu_mi(e, X64_ADD, X64_64, X64_RBX, ARM64_JIT_OFF(cpu.executed),
+		           (int32_t)pending);
+	x64_mov_ri(e, X64_RCX, (uintptr_t)&b->exits[k]);
+	x64_load(e, X64_64, X64_RAX, X64_RCX, (int32_t)offsetof(JitExit, link));
+	x64_test_rr(e, X64_64, X64_RAX, X64_RAX);
+	unlinked[(*num_unlinked)++] = x64_jcc(e, X64_E);
+	if (((va ^ block_va) >> 12) != 0) {
+		int32_t entry = fetch_entry(va);
+
+		x64_mov_ri(e, X64_RDX, va & ~(uint64_t)0xfff);
+		x64_alu_rm(e, X64_CMP, X64_64, X64_RDX, X64_RBX,
+		           entry + (int32_t)offsetof(Arm64Page, va));
+		unlinked[(*num_unlinked)++] = x64_jcc(e, X64_NE);
+		x64_alu_mi(e, X64_CMP, X64_32, X64_RBX,
+		           entry + (int32_t)offsetof(Arm64Page, el), (int32_t)el);
+		unlinked[(*num_unlinked)++] = x64_jcc(e, X64_NE);
+		/* The same host memory is the same page: RAM has no aliases. */
+		x64_load(e, X64_64, X64_RDX, X64_RAX,
+		         (int32_t)offsetof(JitBlock, host));
+		x64_alu_rm(e, X64_CMP, X64_64, X64_RDX, X64_RBX,
+		           entry + (int32_t)offsetof(Arm64Page, host));
+		unlinked[(*num_unlinked)++] = x64_jcc(e, X64_NE);
+	}
+	x64_load(e, X64_64, X64_RAX, X64_RAX, (int32_t)offsetof(JitBlock, chain));
+	x64_test_rr(e, X64_64, X64_RAX, X64_RAX);
+	unlinked[(*num_unlinked)++] = x64_jcc(e, X64_E);
+	x64_jmp_r(e, X64_RAX);
+}
+
+/* What the translation of a block gives besides its code. */
+typedef struct BlockCode {
+	unsigned native;             /* instructions with code of their own */
+	size_t chain;                /* where an exit enters the code */
+	uint64_t exit_va[JIT_EXITS]; /* where the exits go; 0 for none */
+} BlockCode;
+
+/*
+ * The code of a block of count instructions at the PC of c, which b will
+ * be, a function of the System V AMD64 ABI that takes the core: for each
+ * instruction, the code of its own that jit_insn.c gives, else
+ * block_step(core, insn) and a return when it gives 0; then the exits,
+ * if the block has any. RBX holds the core and R12 block_step(),
+ * callee-saved (ABI 3.2.1); three pushes after the return address leave
+ * RSP at a multiple of 16 for the calls (3.2.2). Every block has that
+ * start, so that the code of one goes on in the frame of another: an
+ * exit enters after it, at the chain, which returns at once when the
+ * turn has no room for the block (Cpu.executed + count > jit_limit). A
+ * call jumps over that check, which the dispatcher made.
+ */
+static void emit_block(X64Emitter *e, const Arm64Cpu *c, JitBlock *b,
+                       const uint32_t *insns, unsigned count, BlockCode *out)
+{
+	X64Label to_end[BLOCK_MAX + 1], unlinked[JIT_EXITS * UNLINKED_JUMPS];
+	X64Label body, skip = 0;
+	unsigned num_to_end = 0, num_unlinked = 0, pending = 0;
 	bool pc_behind = false;
+	/* Not at a branch: the block goes on to the next instruction. */
+	bool falls = !ends_block(insns[count - 1]);
 	/*
 	 * The stack pointer, as current_sp() selects it. Only a branch sets
-	 * pc_set, and a branch ends the block.
+	 * pc_set or exits, and a branch ends the block.
 	 */
 	Arm64Jit j = {.e = e,
 	              .el = c->el,
@@ -203,15 +301,23 @@ static unsigned emit_block(X64Emitter *e, const Arm64Cpu *c,
 	                    8 * (int32_t)(c->sp_sel ? c->el : 0),
 	              .pc = c->pc};
 
+	*out = (BlockCode){0};
 	x64_push(e, X64_RBX);
 	x64_push(e, X64_R12);
 	x64_push(e, X64_R13);
 	x64_mov_rr(e, X64_64, X64_RBX, X64_RDI);
 	x64_mov_ri(e, X64_R12, (uintptr_t)block_step);
+	body = x64_jmp(e);
+	out->chain = e->pos;
+	x64_load(e, X64_64, X64_RAX, X64_RBX, ARM64_JIT_OFF(cpu.executed));
+	x64_alu_ri(e, X64_ADD, X64_64, X64_RAX, (int32_t)count);
+	x64_alu_rm(e, X64_CMP, X64_64, X64_RAX, X64_RBX, ARM64_JIT_OFF(jit_limit));
+	to_end[num_to_end++] = x64_jcc(e, X64_A);
+	x64_bind(e, body);
 	for (unsigned i = 0; i < count; i++, j.pc += 4) {
 		j.pending = pending;
 		if (arm64_jit_insn(&j, insns[i])) {
-			native++;
+			out->native++;
 			pending++;
 			pc_behind = !j.pc_set;
 			continue;
@@ -220,39 +326,60 @@ static unsigned emit_block(X64Emitter *e, const Arm64Cpu *c,
 		x64_mov_rr(e, X64_64, X64_RDI, X64_RBX);
 		x64_mov_ri(e, X64_RSI, insns[i]);
 		x64_call_r(e, X64_R12);
-		if (i + 1 < count) {
+		if (i + 1 < count || falls) {
 			x64_test_rr(e, X64_32, X64_RAX, X64_RAX);
-			exits[num_exits++] = x64_jcc(e, X64_E);
+			to_end[num_to_end++] = x64_jcc(e, X64_E);
 		}
 	}
-	sync(e, j.pc, &pc_behind, &pending);
-	size_t exit = e->pos;
+	if (falls) {
+		j.exit_va[0] = j.pc;
+		j.num_exits = 1;
+	}
+	if (j.num_exits == 2)
+		skip = x64_jcc(e, j.exit_skip);
+	for (unsigned k = 0; k < j.num_exits; k++) {
+		if (k == 1)
+			x64_bind(e, skip);
+		emit_exit(e, b, k, c->pc, c->el, j.exit_va[k], pending, unlinked,
+		          &num_unlinked);
+		out->exit_va[k] = j.exit_va[k];
+	}
+	if (j.num_exits != 0) {
+		for (unsigned i = 0; i < num_unlinked; i++)
+			x64_bind(e, unlinked[i]);
+		x64_store(e, X64_64, X64_RBX, ARM64_JIT_OFF(jit_exit), X64_RCX);
+	} else {
+		sync(e, j.pc, &pc_behind, &pending);
+	}
+	size_t end = e->pos;
 
-	for (unsigned i = 0; i < num_exits; i++)
-		x64_bind(e, exits[i]);
+	for (unsigned i = 0; i < num_to_end; i++)
+		x64_bind(e, to_end[i]);
 	x64_pop(e, X64_R13);
 	x64_pop(e, X64_R12);
 	x64_pop(e, X64_RBX);
 	x64_ret(e);
 	for (unsigned i = 0; i < j.num_slow; i++)
-		emit_slow(e, &j.slow[i], exit);
-	return native;
+		emit_slow(e, &j.slow[i], end);
 }
 
 /* Add the block of count instructions at the PC, at pa; NULL if full. */
-static const JitBlock *add_block(Arm64Cpu *c, JitCache *cache,
-                                 const uint32_t *insns, unsigned count,
-                                 uint64_t pa)
+static JitBlock *add_block(Arm64Cpu *c, JitCache *cache, const uint32_t *insns,
+                           unsigned count, uint64_t pa)
 {
 	X64Emitter e;
-	unsigned native;
-	JitBlock *b;
+	BlockCode code;
+	JitBlock *b = jit_cache_begin(cache, &e);
 
-	jit_cache_begin(cache, &e);
-	native = emit_block(&e, c, insns, count);
-	b = jit_cache_add(cache, &e, pa, c->pc, block_flags(c), count);
-	if (b != NULL)
-		b->native = native;
+	if (b == NULL)
+		return NULL;
+	emit_block(&e, c, b, insns, count, &code);
+	b = jit_cache_add(cache, &e, pa, c->pc, block_flags(c), count, code.chain);
+	if (b == NULL)
+		return NULL;
+	b->native = code.native;
+	for (unsigned k = 0; k < JIT_EXITS; k++)
+		b->exits[k].va = code.exit_va[k];
 	return b;
 }
 
@@ -263,13 +390,13 @@ static const JitBlock *add_block(Arm64Cpu *c, JitCache *cache,
  * fit even in an empty cache. The cache watches the page of a block that
  * it keeps, so no core may write to it through its write page cache.
  */
-static const JitBlock *translate(Arm64Cpu *c, JitCache *cache,
-                                 const uint8_t *page, uint64_t pa)
+static JitBlock *translate(Arm64Cpu *c, JitCache *cache, const uint8_t *page,
+                           uint64_t pa)
 {
 	unsigned offset = (unsigned)(c->pc & 0xfff);
 	uint32_t insns[BLOCK_MAX];
 	unsigned count = 0;
-	const JitBlock *b;
+	JitBlock *b;
 
 	do {
 		insns[count] = load_le32(page + offset + 4 * count);
@@ -291,11 +418,11 @@ static const JitBlock *translate(Arm64Cpu *c, JitCache *cache,
  * The block at the PC, translated now if it was not, or NULL when the
  * fetch page cache does not hold the PC's page.
  */
-static const JitBlock *find_block(Arm64Cpu *c, JitCache *cache)
+static JitBlock *find_block(Arm64Cpu *c, JitCache *cache)
 {
 	const Arm64Page *page = arm64_page_find(c, ARM64_PAGE_FETCH, c->pc, c->el);
 	uint64_t pa;
-	const JitBlock *b;
+	JitBlock *b;
 
 	if (page == NULL)
 		return NULL;
@@ -304,14 +431,42 @@ static const JitBlock *find_block(Arm64Cpu *c, JitCache *cache)
 	return b != NULL ? b : translate(c, cache, page->host, pa);
 }
 
+/*
+ * Link exit, by which a block left without a link, to b, the block that
+ * the dispatcher found next, when b is the exit's block: at the exit's
+ * address, for the flags of the exit's own block, and, for an exit within
+ * the page of its own block, in the same page. Whenever the exit runs
+ * after that, b is the block that find_block() would give, if the exit's
+ * code finds b still kept and, for an exit to another page, the page
+ * mapped as b's: the exit's own block runs only while the fetch page
+ * cache maps its page as when that block was found or entered, and
+ * nothing that runs before an exit changes the Exception level,
+ * PSTATE.SP or the fetch page cache. So an exit can be linked at any
+ * time, also after the dispatcher stepped the interpreter, took an
+ * interrupt, or emptied the cache (the exit's block, forgotten, does not
+ * run again; a new block in its place starts with no links).
+ */
+static void link_exit(JitCache *cache, JitExit *exit, JitBlock *b)
+{
+	const JitBlock *from = exit->from;
+
+	if (b->va != exit->va || b->flags != from->flags)
+		return;
+	if (((exit->va ^ from->va) >> 12) == 0 && ((b->pa ^ from->pa) >> 12) != 0)
+		return;
+	exit->link = b;
+	cache->links++;
+}
+
 EXEC_MEM_CALLER uint64_t arm64_jit_run(Arm64Cpu *c, uint64_t max_insns)
 {
 	Cpu *base = &c->cpu;
 	JitCache *cache = c->config.jit;
 
+	c->jit_limit = max_insns;
 	while (base->executed < max_insns && base->state == CPU_RUNNING &&
 	       base->machine->stop == MACHINE_STOP_NONE) {
-		const JitBlock *b = NULL;
+		JitBlock *b = NULL;
 
 		/* What the interpreter's step() does first. */
 		if (arm64_interrupt_requested(c) && arm64_take_pending_interrupt(c)) {
@@ -321,7 +476,12 @@ EXEC_MEM_CALLER uint64_t arm64_jit_run(Arm64Cpu *c, uint64_t max_insns)
 		/* step() raises the faults of a misaligned PC and of PSTATE.IL. */
 		if ((c->pc & 3) == 0 && !c->il)
 			b = find_block(c, cache);
+		if (b != NULL && c->jit_exit != NULL) {
+			link_exit(cache, c->jit_exit, b);
+			c->jit_exit = NULL;
+		}
 		if (b != NULL && b->count <= max_insns - base->executed) {
+			cache->calls++;
 			b->code(c);
 			continue;
 		}
