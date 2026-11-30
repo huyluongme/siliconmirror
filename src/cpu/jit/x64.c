@@ -449,6 +449,12 @@ void x64_call_r(X64Emitter *e, X64Reg reg)
 	op_rr(e, X64_32, 0xFF, 2, reg);
 }
 
+void x64_jmp_r(X64Emitter *e, X64Reg reg)
+{
+	/* FF /4: JMP r/m64 */
+	op_rr(e, X64_32, 0xFF, 4, reg);
+}
+
 X64Label x64_jmp(X64Emitter *e)
 {
 	/* E9 cd: JMP rel32 */

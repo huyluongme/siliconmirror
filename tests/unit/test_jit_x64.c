@@ -459,6 +459,8 @@ static void test_call(void)
 {
 	CASE(x64_call_r(&e, X64_RAX), 0xFF, 0xD0);       /* call rax */
 	CASE(x64_call_r(&e, X64_R11), 0x41, 0xFF, 0xD3); /* call r11 */
+	CASE(x64_jmp_r(&e, X64_RAX), 0xFF, 0xE0);        /* jmp rax */
+	CASE(x64_jmp_r(&e, X64_R11), 0x41, 0xFF, 0xE3);  /* jmp r11 */
 
 	/* E8 with the target minus the end of the CALL. */
 	CASE(x64_call(&e, RUN_BASE + 5 + 0x100), 0xE8, 0x00, 0x01, 0x00, 0x00);

@@ -235,6 +235,9 @@ void x64_call(X64Emitter *e, uintptr_t target);
 /* CALL reg. */
 void x64_call_r(X64Emitter *e, X64Reg reg);
 
+/* JMP reg: to the address that reg holds. */
+void x64_jmp_r(X64Emitter *e, X64Reg reg);
+
 /* A forward JMP or Jcc with a 32-bit displacement, bound later to the
  * position x64_bind() is called at. */
 X64Label x64_jmp(X64Emitter *e);
