@@ -99,7 +99,14 @@ byte is alone in its page. JIT translation (perf7): random encodings
 almost never make several fixed fields valid at once (BR's fields under
 another op0, opc with bit 24): list such encodings by hand; a register
 that the ABI does not keep (RDI after a call) may still hold the right
-value, so deleting its set-up passes until other code clobbers it. Mutation testing does not prove a model right: a
+value, so deleting its set-up passes until other code clobbers it.
+JIT chaining (perf12): a page cache index taken with one bit too many
+(`& 65`) and a same-page test with `&` for `^` pass with the next page
+as the target (page 0x81 against 0x80): use a page sharing no bit with
+the block's, whose entry takes all six bits (0x7e); a block that runs
+once at a page's end is never made (the first fetch of a page goes to
+the interpreter), so fill the fetch page cache first; a condition left
+0 (X64_O) is caught only when x86's OF is set at that point. Mutation testing does not prove a model right: a
 misread datasheet passes it. Real software (U-Boot, Linux) is the
 strongest check.
 

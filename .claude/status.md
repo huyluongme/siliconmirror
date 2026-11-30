@@ -3,8 +3,8 @@
 Update this file at the end of every task, in the same commit as the
 work (or the next one), so a new session starts from here.
 
-- **Date:** 2026-11-30
-- **master:** 6ecfd10 (phase 3c; 3e.1 on top once committed).
+- **Date:** 2026-12-01
+- **master:** 0e14ea3 (phase 3e.1; 3e.2 on top once committed).
 - **Phase 3.0 done:** the profile before the JIT, in
   `.claude/knowledge/performance.md` ("Phase 3.0"): 92 % of Pi OS's host
   time is the interpreter; the guest code is flat integer, load/store
@@ -16,21 +16,23 @@ work (or the next one), so a new session starts from here.
   (`docs/boot-logs/raspi3b-raspios.log`, `tests/raspios/`).
   Networking to the host is done: `-net tap`, `-net pcap`, `-net user`
   with TCP and `hostfwd`.
-- **Last task:** performance phase 3e.1 (3e before 3d, the owner's
-  choice after measuring both): MRS, hints and barriers no longer end
-  a block; DMB, DSB, ISB and the NOP hints have empty native code.
-  Measured (release, -jit on): U-Boot -clock virtual 20.2 -> 14.0 s,
-  the Linux session 50.8 -> 37.3 s. Mutation perf11: 75 mutants, 72 killed, 3
-  equivalent.
-  Details: `.claude/knowledge/performance.md`, "Phase 3d" and
-  "Phase 3e".
+- **Last task:** performance phase 3e.2: a block's exits to a fixed
+  address (B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, the fall-through at a
+  page end or 64 instructions) jump straight into the next block,
+  through links the dispatcher writes once it has checked them (no
+  code patching). Measured (release, -jit on, against 3e.1): the loop
+  0.646 -> 0.237 s, U-Boot -clock virtual 14.62 -> 11.24 s, the Linux
+  session 38.59 -> 31.59 s; against the interpreter 10.2, 3.3 and 3.9
+  times as fast. Mutation perf12: 219 mutants, 205 killed, 1 did not
+  compile, 14 equivalent.
 
 ## Next tasks
 
-1. **Next: performance phase 3e.2** (chaining the direct exits), then
-   3e.3 (indirect branches, after measuring 3e.2), then 3d (lazy NZCV,
-   re-measured first). Plan agreed: `.claude/knowledge/performance.md`,
-   "Phase 3e"; `/effort xhigh` for 3e.2's design details.
+1. **Next: performance phase 3e.3** (indirect branches: BR, BLR, RET).
+   The probe of 3e.2 shows that 96 % of the chains that the dispatcher
+   still starts end at a block without an exit, mostly these. Then 3d
+   (lazy NZCV, re-measured first). Plan: `.claude/knowledge/performance.md`,
+   "Phase 3e"; `/effort xhigh` for 3e.3's design.
 2. The console hang: typing while the kernel prints a line (see
    tests/linux/user.txt); find which side (PL011 or the guest) loops.
 3. Display (HVS channels, pixelvalves, HDMI) and USB keyboard/mouse.

@@ -463,3 +463,66 @@ NOP), 3 equivalent: CRm:op2 read with bit 12 (only the barriers have
 it, and they use its low 3 bits), L:op0:op1:CRn read with bit 22
 (always 0 in a system instruction), `(crm_op2 & 6) >= 4` for
 `(crm_op2 & 7) >= 4` (both mean bit 2).
+
+3e.2 done (2026-12-01). As planned, with three choices made in the
+design:
+
+- A link is checked when it is written, fully: the target block is at
+  the exit's VA, for the flags of the exit's own block, and, for an exit
+  within its page, in that block's PA page. Whenever the exit runs
+  later, that block is the one find_block() would give, if the exit's
+  own run-time checks pass (target kept; for another page, the entry
+  as below): the exit's block runs only while its page is mapped as
+  when it was entered, and nothing before an exit changes the EL,
+  PSTATE.SP or the fetch page cache (TLB flushes come only from TLBI,
+  MSR, reset and the board, all at a block's end or between turns). So
+  the pending exit (`Arm64Cpu.jit_exit`) is simply linked to the next
+  block the dispatcher finds, or dropped; no rule about interrupts,
+  interpreter steps or flushes in between. A pending exit whose block
+  a flush forgot points into a JitBlock slot that holds either the old
+  block (unreachable, its links cleared when reused) or a new one
+  (consistent, `from` and `va` set by jit_cache_add() and add_block()).
+- The page check of an exit to another page compares the entry's VA,
+  EL and host pointer with the target block's (`JitBlock.host`), not
+  its PA: an emptied entry (all zero) then never matches, which a PA
+  of 0 could, and the bus has no RAM aliases, so the host page is the
+  PA page.
+- A call from the dispatcher jumps over the room check that an exit's
+  entry makes: the dispatcher checked it, and a stricter check would
+  otherwise make the dispatcher call the block forever.
+
+Measured (release, -jit on, alternating 3e.1 and 3e.2 on the same
+machine state; best of 3, the Linux session of 2): the loop 0.646 ->
+0.237 s (-63 %), U-Boot -clock virtual 14.62 -> 11.24 s (-23 %, noisy),
+the Linux session 38.59 -> 31.59 s (-18 %).
+
+What is left for 3e.3, counted with a throwaway patch (Linux session,
+-jit on, 4 cores summed): 1937 M blocks run, 1655 M (85 %) entered by an
+exit, 282 M called by the dispatcher. The chains that the dispatcher
+called ended: 271 M (96 %) at a block without an exit (BR, BLR, RET,
+ERET, a System instruction or one the interpreter runs at the end),
+6.2 M at an exit not linked, 5.3 M at a target without room in the
+turn, 0.15 M at an instruction that stopped the block. The dispatcher
+also stepped the interpreter 25 M times (15 M for lack of room, 10 M
+for a fetch page cache miss). 276 K links made, 384 K translations, 4
+flushes, 22 K blocks dropped. So 3e.3 (the indirect branches) is where
+the dispatcher's remaining calls are.
+Against the interpreter (release, -jit off, the same machine state,
+best of 3, the Linux session once): the loop 2.42 s (10.2 times),
+U-Boot 36.97 s (3.3 times), the Linux session 123.6 s (3.9 times).
+
+Mutation perf12 (jit.c, jit_insn.c, cache.c, x64.c since 0e14ea3): 219
+mutants, 1 did not compile, 205 killed (4 of them by the tests that
+the first run asked for: both exits of a CBZ at a page's end in other
+pages, a target page whose entry takes all six bits of the index and
+whose number shares no bit with the block's, a block that falls to the
+next page with x86's OF set), 14 equivalent: larger arrays; the fetch
+kind's index 0 times or over the entries; checks added to exits within
+the page (`>> 11`, `|`, `<< 12`, which drops them only for pages that
+differ in bits 52-63, out of a direct branch's reach); bit 0 of a
+target (a multiple of 4); `offsetof(Arm64Page, va)` 0; `skip`'s first
+value (set before its use); the jump over the room check unbound (rel32
+0: the dispatcher's call makes the check, which passes as the
+dispatcher's did); the return of the last instruction tested when the
+block ends at a branch (nothing follows but the end); the NULL slot of
+a full table (jit_cache_add() refuses the block too).
