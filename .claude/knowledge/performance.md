@@ -363,3 +363,103 @@ own, as one task (the owner's choice: not split into steps).
   switch's last case; one stub too many, after the ret; return 2 for
   1; the TEST EAX after the call of block_slow(), kept though gcc's
   code leaves ZF right without it, as the ABI promises no flags).
+
+## Phase 3d: the measurement before the design (2026-11-30, at 6ecfd10)
+
+Before designing lazy NZCV, two throwaway patches measured what it and
+chaining could gain, by doubling a cost and timing the difference
+(release, -jit on, best of 3 for the loop and U-Boot -clock virtual,
+best of 2 for the Linux session; each pair run alternately):
+
+- The flag code doubled (`set_nzcv()` computed twice, `test_cond()`
+  emitted twice): loop 0.648 -> 0.758 s (+17 %), U-Boot 19.08 ->
+  19.35 s (+1.4 %), Linux 52.0 -> 54.4 s (+4.6 %). This is the most
+  that removing all flag work could save.
+- The block lookup doubled (`find_block()` called twice before each
+  block): loop 0.651 -> 1.304 s (+100 %), U-Boot 19.9 -> 30.1 s
+  (+51 %), Linux 57.0 -> 79.3 s (+39 %) (this pair ran on a slower,
+  noisier machine state). The lookup is a chain of dependent loads
+  (page cache entry, the cache, its bucket, the block), so each costs
+  about as much as the loop's whole block; chaining removes it for
+  direct branches, with the dispatcher's return and call.
+
+## Phase 3e: the plan agreed with the owner (2026-11-30)
+
+The owner chose 3e before 3d. A throwaway tally of how blocks end
+(Linux session, -jit on, at 6ecfd10): 2.67 G blocks run, 2.5
+instructions each. Their last instruction: B.cond, CBZ, CBNZ, TBZ or
+TBNZ 52.0 %, a hint 12.6 % (the YIELD of cpu_relax() and the like), MRS
+12.0 %, B or BL 10.2 %, BR, BLR, RET or ERET 10.0 %, a barrier 3.0 %,
+none (page end or 64 instructions) 0.1 %, SYS, MSR and exception
+generating together 0.2 %.
+
+Three steps, each a task with its mutation run and boot log:
+
+- 3e.1: longer blocks. MRS, the hints and the barriers no longer end a
+  block: they change nothing that a block or the interrupt rule takes
+  as fixed (the Exception level, PSTATE.SP, DAIF, HCR_EL2, SCR_EL3, the
+  translation regime), and what they may change, block_step() already
+  sees (an exception, `asserted`, a core halted by WFI or WFE, a stop).
+  DMB, DSB, ISB and the hints that branch_sys.c runs as NOP get code of
+  their own: none, only the count. CLREX, WFE, WFI, SEV, SEVL and MRS
+  stay calls of the interpreter. Removes 27.6 % of the block ends.
+- 3e.2: chaining the direct exits. A block that ends with a branch to a
+  fixed address (B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ with code of their
+  own) or that runs past its last instruction has an exit for each
+  address it can go to (two for a conditional branch). An exit jumps
+  to the next block's code, without going back to the dispatcher,
+  when:
+  - a link to the next block is set and the block is still kept: the
+    exit reads the link in its own JitBlock, then the target's `chain`
+    (its code after the prologue), NULL once a write to its page
+    dropped it; an indirect jump with one target for each exit;
+  - for a target in another page, the core's fetch page cache still
+    maps the target's page, at this Exception level, to the physical
+    page of the target block: find_block()'s own check, a few compares
+    at fixed offsets from RBX;
+  - the turn has room for the target block, checked at the target's
+    chain entry: `executed + count <= limit`, the turn's max_insns kept
+    in Arm64Cpu; else back to the dispatcher, which steps the
+    interpreter as today.
+  Nothing else that the dispatcher checks can have changed since the
+  chain's first block: the interrupt decision (its inputs change only
+  through MMIO, which ends a block, the rest through MSR, exceptions and
+  ERET, which end a block that does not chain), PSTATE.IL, the PC's
+  alignment, the core's state, the machine's stop. Same-page links need
+  no page check: the page's entry was checked when the chain entered
+  the block, and nothing in a block that chains changes the fetch page
+  cache.
+  Links are data, no code is patched. An unlinked exit records itself
+  in the core and returns; when the dispatcher's next step finds a block
+  for that PC (no interrupt taken, no interpreter step, no flush in
+  between), it writes the link, after checking the target's VA, flags
+  and, within a page, its page. A drop sets `chain` to NULL; a link
+  pending across a flush is not written. x64.c gains JMP r64.
+- 3e.3: the indirect branches (BR, BLR, RET: 10 %) and the dispatcher
+  itself through a per-core table of recent blocks indexed by the VA,
+  each entry checked as above (VA, flags, page, kept), emptied after a
+  flush. Decided after measuring 3e.2.
+
+Tests: the new classes of 3e.1 against the interpreter (exact count of
+code of its own); blocks with MRS of the counter, WFI and WFE in the
+middle; chains across the turn's limit at every boundary, a remap of a
+target page between turns, a target dropped by a write from another
+page, a flush with a link pending, an interrupt asserted by MMIO in a
+chain; counters of links made and of blocks the dispatcher calls; the
+bare-metal and session twins, byte-identical boot logs. Linking
+translated blocks so that one goes to the next without the dispatcher
+is common in dynamic translators (general knowledge; no other project's
+source read).
+
+3e.1 done (2026-11-30). Measured (release, -jit on, best of 3, the
+Linux session best of 2; before -> after): U-Boot -clock virtual
+20.24 -> 13.97 s (-31 %), the Linux session 50.83 -> 37.26 s (-27 %),
+the counting loop 0.630 s both (it has no hint, barrier or MRS). The
+blocks ending at a WFI now run on to the next end (the tests that ran
+into UDF after WFI count 64 instructions). Mutation perf11: 75
+mutants (2 did not compile), 72 killed after two new classes (the
+hint and barrier fields with L 1, and with bit 25 set: UNDEFINED, not
+NOP), 3 equivalent: CRm:op2 read with bit 12 (only the barriers have
+it, and they use its low 3 bits), L:op0:op1:CRn read with bit 22
+(always 0 in a system instruction), `(crm_op2 & 6) >= 4` for
+`(crm_op2 & 7) >= 4` (both mean bit 2).

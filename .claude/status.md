@@ -4,7 +4,7 @@ Update this file at the end of every task, in the same commit as the
 work (or the next one), so a new session starts from here.
 
 - **Date:** 2026-11-30
-- **master:** 23d35ca (phase 3b.3; 3c on top once committed).
+- **master:** 6ecfd10 (phase 3c; 3e.1 on top once committed).
 - **Phase 3.0 done:** the profile before the JIT, in
   `.claude/knowledge/performance.md` ("Phase 3.0"): 92 % of Pi OS's host
   time is the interpreter; the guest code is flat integer, load/store
@@ -16,19 +16,21 @@ work (or the next one), so a new session starts from here.
   (`docs/boot-logs/raspi3b-raspios.log`, `tests/raspios/`).
   Networking to the host is done: `-net tap`, `-net pcap`, `-net user`
   with TCP and `hostfwd`.
-- **Last task:** performance phase 3c: loads and stores of the
-  general-purpose registers in native code (fast path on the page
-  cache, slow path calling the interpreter). Measured (release, off ->
-  on): U-Boot -clock virtual 36.7 -> 18.5 s, sessions U-Boot 191 ->
-  109 s, Linux 124 -> 53 s; page cache hits 98.1 %. Mutation perf10:
-  628 mutants, 597 killed, 31 equivalent. Details:
-  `.claude/knowledge/performance.md`, "Phase 3c".
+- **Last task:** performance phase 3e.1 (3e before 3d, the owner's
+  choice after measuring both): MRS, hints and barriers no longer end
+  a block; DMB, DSB, ISB and the NOP hints have empty native code.
+  Measured (release, -jit on): U-Boot -clock virtual 20.2 -> 14.0 s,
+  the Linux session 50.8 -> 37.3 s. Mutation perf11: 75 mutants, 72 killed, 3
+  equivalent.
+  Details: `.claude/knowledge/performance.md`, "Phase 3d" and
+  "Phase 3e".
 
 ## Next tasks
 
-1. **Next: performance phase 3d** (lazy NZCV), then 3e (chaining):
-   agree the design with the owner first, `/effort xhigh` for it. Plan:
-   `.claude/knowledge/performance.md`, "Phase 3".
+1. **Next: performance phase 3e.2** (chaining the direct exits), then
+   3e.3 (indirect branches, after measuring 3e.2), then 3d (lazy NZCV,
+   re-measured first). Plan agreed: `.claude/knowledge/performance.md`,
+   "Phase 3e"; `/effort xhigh` for 3e.2's design details.
 2. The console hang: typing while the kernel prints a line (see
    tests/linux/user.txt); find which side (PL011 or the guest) loops.
 3. Display (HVS channels, pixelvalves, HDMI) and USB keyboard/mouse.
