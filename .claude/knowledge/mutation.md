@@ -106,7 +106,14 @@ as the target (page 0x81 against 0x80): use a page sharing no bit with
 the block's, whose entry takes all six bits (0x7e); a block that runs
 once at a page's end is never made (the first fetch of a page goes to
 the interpreter), so fill the fetch page cache first; a condition left
-0 (X64_O) is caught only when x86's OF is set at that point. Mutation testing does not prove a model right: a
+0 (X64_O) is caught only when x86's OF is set at that point.
+
+JIT indirect exits (perf13): a lookup that only saves time (the
+dispatcher's table before the cache's hash) gives the same results
+without it; a test sees it by what it keeps: an exact copy of a block
+put in the entry must still be there after the run.
+
+Mutation testing does not prove a model right: a
 misread datasheet passes it. Real software (U-Boot, Linux) is the
 strongest check.
 

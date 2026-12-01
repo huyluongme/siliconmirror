@@ -526,3 +526,99 @@ value (set before its use); the jump over the room check unbound (rel32
 dispatcher's did); the return of the last instruction tested when the
 block ends at a branch (nothing follows but the end); the NULL slot of
 a full table (jit_cache_add() refuses the block too).
+
+### Phase 3e.3: the plan (2026-12-01, agreed with the owner)
+
+What 3e.2 left: the 271 M chains that end at a block without an exit
+end nearly all at BR, BLR or RET (in the tally above ERET and the
+System instructions are a small part: ERET a few per exception, the
+rest 0.2 % of the block ends). They go back to the dispatcher only to
+find the next block. The hottest waits are such chains: U-Boot's
+`__udelay` calls `get_ticks` (BL, RET), the kernel's `wait_for_xmitr`
+reads the LSR through `serial_in` (BLR, RET).
+
+- A per-core table of recent blocks, `Arm64Cpu.jit_table`: 4096
+  pointers to JitBlock (32 KB a core), indexed by bits 13:2 of a
+  block's VA, NULL for none. The dispatcher writes each block that
+  find_block() gives into the entry of its VA. The size is a choice of
+  this model, to measure (the hit rate with a throwaway counter; 1024
+  and 16384 compared).
+- An indirect exit: a block whose last instruction is BR, BLR or RET
+  with code of its own, after its code stored the PC and the block
+  counted, reads the entry of the PC and jumps to the entry's block's
+  chain when all of these hold, else returns to the dispatcher:
+  - the entry holds a block, at the PC (so the PC is aligned), for the
+    flags of the exit's own block (EL and PSTATE.SP: nothing in a block
+    changes them);
+  - the fetch page cache's entry of the PC maps the PC's page, at that
+    EL, to the block's host page (3e.2's check of an exit to another
+    page; arm64_page_find()'s `host != NULL` holds since the block's
+    host is not NULL);
+  - the block is kept (`chain` not NULL).
+  The block is then the one find_block() would give: the same VA, flags
+  and PA (the same host page, the bus has no RAM aliases; the same
+  offset in the page as the VA), and a kept block is the only one for
+  its (PA, VA, flags). The dispatcher's other checks hold as for 3e.2's
+  exits: the interrupt decision, PSTATE.IL, a running core and machine;
+  the room in the turn at the chain's entry. No link and no pending
+  exit: a miss returns, and the dispatcher fills the entry.
+- The dispatcher looks in the table first: when the entry of the PC
+  holds a kept block at (PA, VA, flags), it skips jit_cache_find()'s
+  hash.
+- Emptied after a flush: the blocks a flush forgets keep their `chain`,
+  into code that a later translation writes over. Each core keeps the
+  cache's count of flushes (`JitCache.flushes`) as it was when it last
+  emptied its table; find_block() empties the table when the counts
+  differ, before it reads the table and again after translate(), which
+  may flush. A flush happens only between blocks (a translation by the
+  dispatcher of some core, or the machine's reset between turns), so
+  no block's code reads the table between a flush and its emptying.
+- About 25 x86 instructions with what x64.c has: the entries' addresses
+  are computed with SHL or SHR, AND and ADD (no index addressing).
+  `_Static_assert` that an Arm64Page is 32 bytes.
+- Expected: a few percent overall (3e.2 removed 1655 M dispatcher calls
+  for 7 s), more in the waits above. Measured as 3e.2: the loop (no
+  indirect branch: no change expected), U-Boot -clock virtual, the
+  Linux session, alternating 3e.2 and 3e.3 builds.
+
+Tests, against the interpreter: a loop of BL and RET (the dispatcher's
+calls bounded), BLR X30, BR to another page; the misses: an entry at
+another VA (the same index), for other flags (another EL, PSTATE.SP),
+a fetch page entry of another EL, a page remapped between turns, a
+dropped target, a misaligned target; the turn's room at every boundary
+of a chain through an indirect exit; an interrupt asserted by MMIO
+before a RET; the table empty after a flush (a machine reset, a full
+cache) before any block runs; the dispatcher's use of the table (a
+remapped page, a dropped block); the bare-metal and session twins,
+byte-identical boot logs. A table of recent translations looked up by
+the target address of indirect branches is common in dynamic
+translators (general knowledge; no other project's source read).
+
+3e.3 done (2026-12-01), as planned. In the tests, copies of a real
+block that differ in one field stand in a table entry, for each check
+of the exit and of the dispatcher (a block of another page differs in
+both its PA and its host page, as a real one would).
+
+Measured (release, -jit on, alternating 3e.2 and 3e.3 on the same
+machine state; best of 3, the Linux session of 2): U-Boot -clock
+virtual 10.68 -> 9.04 s (-15 %), the Linux session 26.99 -> 22.29 s
+(-17 %); more than the estimate, since the hot waits are chains of
+calls and returns. The machine was faster than at 3e.2's measures (3e.2
+gave 11.24 and 31.59 s then). The loop has no indirect branch. The
+table's size, on the Linux session (2 runs each): 1024 entries 22.3 s,
+16384 22.1 s, 4096 24.7 s, all within the noise of the machine
+(22-25 s between runs of one binary): 4096 kept.
+Against the interpreter (release, alternating -jit off and on, best of
+3, the Linux session once off and best of 2 on; a noisier machine
+state): U-Boot 34.00 / 10.31 s (3.3 times), the Linux session 131.05 /
+24.99 s (5.2 times). The loop is not measured again (10.2 times).
+
+Mutation perf13 (jit.c and cpu.h since 775e477): 105 mutants, 4 did
+not compile, 100 killed (2 of them by the test that the first run asked
+for: an exact copy of a block in the dispatcher's entry is taken as the
+block, so the table is looked at before the hash), 1 removed code (the
+exit read the PC again from the core, while RAX holds it: jit_insn.c's
+branch to a register now says so), 4 equivalent: `fetch_entry(1)` for
+`fetch_entry(0)` (the same page); the page mask -0xfff for -0x1000 (bit
+0 of a PC that matched a block's VA is 0); `- offsetof(Arm64Page, va)`
+(0); `n--` after the last miss label.
