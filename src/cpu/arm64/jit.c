@@ -66,6 +66,17 @@
  * Linking translated blocks so that one goes on to the next without the
  * dispatcher is common in dynamic binary translators (general knowledge).
  *
+ * Indirect exits (phase 3e.3). Each core keeps the blocks that the
+ * dispatcher found last in a table, at the entry of their virtual
+ * address (Arm64Cpu.jit_table). A block that ends with BR, BLR or RET
+ * with code of its own looks up the PC there and jumps into the code of
+ * the entry's block when it is the block that find_block() would give
+ * (emit_indirect()); else it returns, and the dispatcher, which looks in
+ * the table first too, writes the block it finds into it. The table is
+ * emptied after a flush (table_check()). A table of recent translations
+ * looked up by the target of an indirect branch is common in dynamic
+ * translators too (general knowledge).
+ *
  * Virtual time stays exact:
  *  - a block runs only when the turn has room for all its instructions,
  *    else the interpreter steps them one by one;
@@ -92,6 +103,9 @@
  */
 
 #include "cpu/arm64/jit.h"
+
+#include <string.h>
+
 #include "core/machine.h"
 #include "cpu/jit/cache.h"
 #include "cpu/jit/x64.h"
@@ -262,6 +276,68 @@ static void emit_exit(X64Emitter *e, JitBlock *b, unsigned k, uint64_t block_va,
 	x64_jmp_r(e, X64_RAX);
 }
 
+/* The jumps of an indirect exit to the return: see emit_indirect(). */
+#define INDIRECT_JUMPS 7
+
+/* The fetch page cache's entry is found by shifts: (va >> 12) * 32. */
+_Static_assert(sizeof(Arm64Page) == 32, "Arm64Page is 32 bytes");
+
+/*
+ * The indirect exit of a block at Exception level el with flags, after a
+ * branch to a register whose code stored the PC and left it in RAX, which
+ * the block's count does not change (phase 3e.3): jump into
+ * the code of the block in the core's table entry of the PC when it is
+ * the block that find_block() would give: at the PC, for flags, in the
+ * page that the fetch page cache maps the PC's page to at el, and kept;
+ * else to the return, through the labels in miss. The block that the
+ * jump enters checks the room in the turn (its chain); the dispatcher's
+ * other checks hold as for an exit to a fixed address (see the top of
+ * this file).
+ */
+static void emit_indirect(X64Emitter *e, unsigned el, uint32_t flags,
+                          X64Label *miss)
+{
+	int32_t entry = fetch_entry(0);
+	unsigned n = 0;
+
+	/* RDX = the entry of the PC, in RAX: bits 13:2, times 8. */
+	x64_mov_rr(e, X64_64, X64_RCX, X64_RAX);
+	x64_shift_ri(e, X64_SHL, X64_64, X64_RCX, 1);
+	x64_alu_ri(e, X64_AND, X64_32, X64_RCX, (ARM64_JIT_TABLE - 1) << 3);
+	x64_alu_rr(e, X64_ADD, X64_64, X64_RCX, X64_RBX);
+	x64_load(e, X64_64, X64_RDX, X64_RCX, ARM64_JIT_OFF(jit_table));
+	x64_test_rr(e, X64_64, X64_RDX, X64_RDX);
+	miss[n++] = x64_jcc(e, X64_E);
+	x64_alu_rm(e, X64_CMP, X64_64, X64_RAX, X64_RDX,
+	           (int32_t)offsetof(JitBlock, va));
+	miss[n++] = x64_jcc(e, X64_NE);
+	x64_alu_mi(e, X64_CMP, X64_32, X64_RDX, (int32_t)offsetof(JitBlock, flags),
+	           (int32_t)flags);
+	miss[n++] = x64_jcc(e, X64_NE);
+	/* RCX = the core plus the offset of the fetch page cache's entry. */
+	x64_mov_rr(e, X64_64, X64_RCX, X64_RAX);
+	x64_shift_ri(e, X64_SHR, X64_64, X64_RCX, 12 - 5);
+	x64_alu_ri(e, X64_AND, X64_32, X64_RCX,
+	           (ARM64_PAGE_ENTRIES - 1) * (int32_t)sizeof(Arm64Page));
+	x64_alu_rr(e, X64_ADD, X64_64, X64_RCX, X64_RBX);
+	x64_alu_ri(e, X64_AND, X64_64, X64_RAX, -0x1000);
+	x64_alu_rm(e, X64_CMP, X64_64, X64_RAX, X64_RCX,
+	           entry + (int32_t)offsetof(Arm64Page, va));
+	miss[n++] = x64_jcc(e, X64_NE);
+	x64_alu_mi(e, X64_CMP, X64_32, X64_RCX,
+	           entry + (int32_t)offsetof(Arm64Page, el), (int32_t)el);
+	miss[n++] = x64_jcc(e, X64_NE);
+	/* The same host memory is the same page: RAM has no aliases. */
+	x64_load(e, X64_64, X64_RSI, X64_RDX, (int32_t)offsetof(JitBlock, host));
+	x64_alu_rm(e, X64_CMP, X64_64, X64_RSI, X64_RCX,
+	           entry + (int32_t)offsetof(Arm64Page, host));
+	miss[n++] = x64_jcc(e, X64_NE);
+	x64_load(e, X64_64, X64_RAX, X64_RDX, (int32_t)offsetof(JitBlock, chain));
+	x64_test_rr(e, X64_64, X64_RAX, X64_RAX);
+	miss[n++] = x64_jcc(e, X64_E);
+	x64_jmp_r(e, X64_RAX);
+}
+
 /* What the translation of a block gives besides its code. */
 typedef struct BlockCode {
 	unsigned native;             /* instructions with code of their own */
@@ -274,18 +350,19 @@ typedef struct BlockCode {
  * be, a function of the System V AMD64 ABI that takes the core: for each
  * instruction, the code of its own that jit_insn.c gives, else
  * block_step(core, insn) and a return when it gives 0; then the exits,
- * if the block has any. RBX holds the core and R12 block_step(),
- * callee-saved (ABI 3.2.1); three pushes after the return address leave
- * RSP at a multiple of 16 for the calls (3.2.2). Every block has that
- * start, so that the code of one goes on in the frame of another: an
- * exit enters after it, at the chain, which returns at once when the
- * turn has no room for the block (Cpu.executed + count > jit_limit). A
- * call jumps over that check, which the dispatcher made.
+ * if the block has any, or the indirect exit of a branch to a register. RBX
+ * holds the core and R12 block_step(), callee-saved (ABI 3.2.1); three pushes
+ * after the return address leave RSP at a multiple of 16 for the calls (3.2.2).
+ * Every block has that start, so that the code of one goes on in the frame of
+ * another: an exit enters after it, at the chain, which returns at once when
+ * the turn has no room for the block (Cpu.executed + count > jit_limit). A call
+ * jumps over that check, which the dispatcher made.
  */
 static void emit_block(X64Emitter *e, const Arm64Cpu *c, JitBlock *b,
                        const uint32_t *insns, unsigned count, BlockCode *out)
 {
 	X64Label to_end[BLOCK_MAX + 1], unlinked[JIT_EXITS * UNLINKED_JUMPS];
+	X64Label miss[INDIRECT_JUMPS];
 	X64Label body, skip = 0;
 	unsigned num_to_end = 0, num_unlinked = 0, pending = 0;
 	bool pc_behind = false;
@@ -350,11 +427,16 @@ static void emit_block(X64Emitter *e, const Arm64Cpu *c, JitBlock *b,
 		x64_store(e, X64_64, X64_RBX, ARM64_JIT_OFF(jit_exit), X64_RCX);
 	} else {
 		sync(e, j.pc, &pc_behind, &pending);
+		if (j.pc_set)
+			emit_indirect(e, c->el, block_flags(c), miss);
 	}
 	size_t end = e->pos;
 
 	for (unsigned i = 0; i < num_to_end; i++)
 		x64_bind(e, to_end[i]);
+	if (j.pc_set)
+		for (unsigned i = 0; i < INDIRECT_JUMPS; i++)
+			x64_bind(e, miss[i]);
 	x64_pop(e, X64_R13);
 	x64_pop(e, X64_R12);
 	x64_pop(e, X64_RBX);
@@ -415,20 +497,49 @@ static JitBlock *translate(Arm64Cpu *c, JitCache *cache, const uint8_t *page,
 }
 
 /*
+ * Empty the core's table of recent blocks when the cache was emptied
+ * since: the blocks that a flush forgot keep their chain, into code that
+ * later translations write over. A flush happens only between blocks,
+ * in translate() or at the machine's reset between turns, so no code of
+ * a block reads the table before the dispatcher has emptied it.
+ */
+static void table_check(Arm64Cpu *c, const JitCache *cache)
+{
+	if (c->jit_flushes != cache->flushes) {
+		memset(c->jit_table, 0, sizeof(c->jit_table));
+		c->jit_flushes = cache->flushes;
+	}
+}
+
+/*
  * The block at the PC, translated now if it was not, or NULL when the
- * fetch page cache does not hold the PC's page.
+ * fetch page cache does not hold the PC's page. The core's table of
+ * recent blocks, looked at first, keeps it in the entry of the PC for
+ * the next lookup and for the indirect exits (emit_indirect()).
  */
 static JitBlock *find_block(Arm64Cpu *c, JitCache *cache)
 {
 	const Arm64Page *page = arm64_page_find(c, ARM64_PAGE_FETCH, c->pc, c->el);
+	JitBlock **entry = &c->jit_table[(c->pc >> 2) & (ARM64_JIT_TABLE - 1)];
+	uint32_t flags = block_flags(c);
 	uint64_t pa;
 	JitBlock *b;
 
 	if (page == NULL)
 		return NULL;
 	pa = page->pa | (c->pc & 0xfff);
-	b = jit_cache_find(cache, pa, c->pc, block_flags(c));
-	return b != NULL ? b : translate(c, cache, page->host, pa);
+	table_check(c, cache);
+	b = *entry;
+	if (b != NULL && b->pa == pa && b->va == c->pc && b->flags == flags &&
+	    b->chain != NULL)
+		return b;
+	b = jit_cache_find(cache, pa, c->pc, flags);
+	if (b == NULL) {
+		b = translate(c, cache, page->host, pa);
+		table_check(c, cache);
+	}
+	*entry = b;
+	return b;
 }
 
 /*

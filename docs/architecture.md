@@ -305,6 +305,18 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
   room for it (`Arm64Cpu.jit_limit`), else returns. `JitCache.links`
   and `JitCache.calls` count the links made and the blocks that the
   dispatcher calls.
+- Indirect exits (phase 3e.3). Each core keeps a table of the blocks
+  that the dispatcher found last, at the entry of their VA
+  (`Arm64Cpu.jit_table`, 4096 entries); the dispatcher looks there
+  before the cache's hash. A block that ends with BR, BLR or RET with
+  code of its own looks up the PC there, and jumps into the chain of
+  the entry's block when it is the one the dispatcher would find: at
+  the PC, for the flags of the exit's block, in the page that the fetch
+  page cache maps the PC's page to at its Exception level, and kept.
+  Else it returns, and the dispatcher fills the entry. A core empties
+  its table when the cache was flushed since (`Arm64Cpu.jit_flushes`),
+  before it reads it: a flush leaves the forgotten blocks' chains in
+  place, over code that is written again.
 - A load or a store has a fast path in the block and a slow path out of
   line. The fast path reads or writes host memory when the interpreter's
   own page cache (`Arm64Cpu.pages`) holds the page for this kind of

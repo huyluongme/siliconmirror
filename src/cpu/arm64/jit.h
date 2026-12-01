@@ -27,8 +27,9 @@
  * instruction with code of its own leaves them to the block, which
  * stores the PC and counts the instructions before it calls the
  * interpreter and at its end. A branch to a register stores the PC it
- * goes to itself; a branch to an address of its own leaves it to the
- * block's exits (phase 3e.2), which store it.
+ * goes to itself, and leaves it in RAX for the block's indirect exit; a branch
+ * to an address of its own leaves it to the block's exits (phase 3e.2), which
+ * store it.
  */
 
 /* A field of Arm64Cpu, as a displacement from RBX. */

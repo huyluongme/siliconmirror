@@ -2514,6 +2514,316 @@ static void test_chain_flush(void)
 	}
 }
 
+/*
+ * Indirect exits (performance phase 3e.3): a block that ends with BR, BLR
+ * or RET goes on to the block in its core's table entry of the PC, when
+ * that is the block that the dispatcher would find.
+ */
+#define CALL_F (CODE + 0x30)
+#define CALL_G (CODE + 0x40)
+#define CALL_END (CODE + 0x50)
+#define RET 0xd65f03c0
+#define BR_X13 0xd61f01a0
+
+/* x1 times: f, then g through X12; then to X13. */
+static const uint32_t calls[] = {
+	0xd2800003,                                     /* mov x3, #0 */
+	0x9400000b,                                     /* 1: bl f */
+	BLR_X12,                                        /* blr x12: g */
+	0xd1000421,                                     /* sub x1, x1, #1 */
+	0xb5ffffa1,                                     /* cbnz x1, 1b */
+	BR_X13,                                         /* br x13: the end */
+	UDF,        UDF, UDF, UDF,    UDF, UDF, ADD_X0, /* f: add x0, x0, #1 */
+	RET,        UDF, UDF, ADD_X5,                   /* g: add x5, x5, #1 */
+	RET,        UDF, UDF, WFI,                      /* the end */
+};
+
+static void calls_init(Pair *p, unsigned cores, size_t max_blocks, uint64_t n)
+{
+	pair_init(p, cores, calls, ARRAY_SIZE(calls), 1 << 20, max_blocks);
+	for (unsigned i = 0; i < cores; i++) {
+		BOTH(p, s, s->c[i]->x[1] = n);
+		BOTH(p, s, s->c[i]->x[12] = CALL_G);
+		BOTH(p, s, s->c[i]->x[13] = CALL_END);
+	}
+}
+
+/* The entry of va in the table of c. */
+static JitBlock **entry_of(Arm64Cpu *c, uint64_t va)
+{
+	return &c->jit_table[(va >> 2) & (ARM64_JIT_TABLE - 1)];
+}
+
+/*
+ * The table of a core of s holds only blocks that its cache keeps since
+ * its last flush, each in the entry of its VA.
+ */
+static bool table_ok(const Side *s, unsigned core)
+{
+	const JitCache *cache = s->jit;
+
+	for (size_t i = 0; i < ARM64_JIT_TABLE; i++) {
+		const JitBlock *b = s->c[core]->jit_table[i];
+
+		if (b != NULL &&
+		    (b < cache->blocks || b >= cache->blocks + cache->num_blocks ||
+		     ((b->va >> 2) & (ARM64_JIT_TABLE - 1)) != i))
+			return false;
+	}
+	return s->c[core]->jit_flushes == cache->flushes;
+}
+
+/*
+ * The dispatcher calls each block of the loop once, but for the block of
+ * the BL (twice: before its link from the CBNZ, and after) and that of
+ * the BR to the end (once): from the second time on, the RETs and the BLR
+ * go through the table, whatever the count of calls.
+ */
+static void test_indirect_calls(void)
+{
+	static const uint64_t ns[] = {3, 50};
+	static const uint64_t vas[] = {CODE + 4, CODE + 8, CODE + 12, CODE + 20,
+	                               CALL_F,   CALL_G,   CALL_END};
+	Pair p;
+
+	for (int run = 0; run < 2; run++) {
+		calls_init(&p, 1, 1024, ns[run]);
+		CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[0], ns[run]);
+		CHECK_EQ(p.jit.c[0]->x[5], ns[run]);
+		CHECK_EQ(p.jit.jit->calls, 8);
+		CHECK_EQ(p.jit.jit->links, 3);
+		for (size_t k = 0; k < ARRAY_SIZE(vas); k++) {
+			const JitBlock *b = block(&p, vas[k]);
+
+			CHECK(b != NULL && *entry_of(p.jit.c[0], vas[k]) == b);
+		}
+		CHECK(table_ok(&p.jit, 0));
+		pair_free(&p);
+	}
+
+	/* A chain through indirect exits ends where the turn has no room. */
+	for (uint64_t n = 1; n <= 70; n++) {
+		calls_init(&p, 1, 1024, 5);
+		for (int i = 0; i < 12; i++)
+			TURN(&p, n);
+		CHECK(table_ok(&p.jit, 0));
+		pair_free(&p);
+	}
+	calls_init(&p, 1, 1024, 5);
+	CHECK_EQ(RUN_SMALL(&p), MACHINE_STOP_IDLE);
+	pair_free(&p);
+}
+
+/*
+ * After a first run of the loop, its table entries are changed before a
+ * second run from the BL, to a copy of a block that differs in one field
+ * that a check reads. In the entry of g, which the BLR's exit reads: the
+ * VA (in the same entry), the flags, the page, dropped;
+ * the BLR must go to the dispatcher, which calls g's block and puts it
+ * back. In the entry of the BL's block, which the dispatcher reads: the
+ * VA, the page, the flags, dropped; the dispatcher must find the block
+ * itself and put it back. An exact copy there, the dispatcher takes as
+ * the block, without the cache's hash.
+ */
+static void test_indirect_misses(void)
+{
+	for (int run = 0; run < 10; run++) {
+		bool exit = run >= 1 && run <= 4;
+		uint64_t va = exit ? CALL_G : CODE + 4;
+		const JitBlock *b;
+		JitBlock fake;
+		uint64_t calls_before;
+		Pair p;
+
+		calls_init(&p, 1, 1024, 3);
+		CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+		b = block(&p, va);
+		CHECK(b != NULL);
+		if (b == NULL) {
+			pair_free(&p);
+			continue;
+		}
+		fake = *b;
+		switch (run) {
+		case 1:
+		case 5:
+			fake.va += 4 * ARM64_JIT_TABLE;
+			break;
+		case 2:
+		case 7:
+			fake.flags = ARM64_JIT_FLAGS(3, 0);
+			break;
+		case 3:
+		case 6: /* a block of another page */
+			fake.pa ^= 0x1000;
+			fake.host += 0x1000;
+			break;
+		case 4:
+		case 8:
+			fake.chain = NULL;
+			break;
+		}
+		if (run != 0)
+			*entry_of(p.jit.c[0], va) = &fake;
+		resume(&p, 0, CODE + 4);
+		BOTH(&p, s, s->c[0]->x[1] = 2);
+		calls_before = p.jit.jit->calls;
+		CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[5], 5);
+		CHECK_EQ(p.jit.jit->calls - calls_before, exit ? 2 : 1);
+		if (run == 9) {
+			CHECK(*entry_of(p.jit.c[0], va) == &fake);
+		} else {
+			CHECK(*entry_of(p.jit.c[0], va) == b);
+			CHECK(table_ok(&p.jit, 0));
+		}
+		pair_free(&p);
+	}
+}
+
+/*
+ * The BLR goes to g + 2 on the second run, whose entry holds g's block:
+ * the PC alignment fault, as the interpreter takes it. The handler goes
+ * on at g's RET.
+ */
+static void test_indirect_misaligned(void)
+{
+	Pair p;
+
+	calls_init(&p, 1, 1024, 3);
+	CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+	resume(&p, 0, CODE + 4);
+	BOTH(&p, s, s->c[0]->x[1] = 2);
+	BOTH(&p, s, s->c[0]->x[12] = CALL_G + 2);
+	CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+	CHECK_EQ(p.jit.c[0]->x[8], 2);
+	CHECK_EQ(p.jit.c[0]->x[5], 3);
+	CHECK_EQ(p.jit.c[0]->x[0], 5);
+	pair_free(&p);
+}
+
+/*
+ * test_chain_pages with a BR to T: the indirect exit goes on to the
+ * block of T's entry only while the fetch page cache maps T's page as
+ * for that block. On the second run, from A or from T itself, where the
+ * dispatcher looks in the table first.
+ */
+static void test_indirect_pages(void)
+{
+	static const uint64_t added[] = {1, 100, 100, 1000, 100};
+	static const uint64_t ts[] = {PG_T, PG_T2};
+	const uint32_t a[] = {0x91000421 /* add x1, x1, #1 */, BR_X12};
+
+	for (int run = 0; run < 20; run++) {
+		uint64_t t = ts[run / 10 % 2];
+		bool from_t = run % 10 >= 5;
+		const JitBlock *y;
+		uint64_t x0, calls_before;
+		Pair p;
+
+		pages_init(&p, 1, t);
+		BOTH(&p, s, put(s, CODE, a, ARRAY_SIZE(a)));
+		BOTH(&p, s, s->c[0]->x[12] = t);
+		map_fetch(&p, 0, t, 3, PG_Y);
+		TURN(&p, 41);
+		y = jit_cache_find(p.jit.jit, PG_Y, t, ARM64_JIT_FLAGS(3, 1));
+		CHECK(y != NULL && *entry_of(p.jit.c[0], t) == y);
+		switch (run % 5) {
+		case 1: /* another page in T's entry */
+			map_fetch(&p, 0, PG_FAR(t), 3, PG_Y);
+			break;
+		case 2: /* T's page at another Exception level */
+			map_fetch(&p, 0, t, 2, PG_Y);
+			break;
+		case 3: /* T's page mapped to another page */
+			map_fetch(&p, 0, t, 3, PG_Z);
+			break;
+		case 4: /* emptied, as by a TLBI */
+			BOTH(&p, s, arm64_tlb_flush(s->c[0]));
+			break;
+		}
+		BOTH(&p, s, s->c[0]->pc = from_t ? t : CODE);
+		x0 = p.jit.c[0]->x[0];
+		calls_before = p.jit.jit->calls;
+		TURN(&p, 4);
+		CHECK_EQ(p.jit.c[0]->x[0] - x0, added[run % 5]);
+		if (!from_t)
+			CHECK_EQ(p.jit.jit->calls - calls_before, run % 5 == 0 ? 1 : 2);
+		CHECK(table_ok(&p.jit, 0));
+		pair_free(&p);
+	}
+}
+
+/*
+ * A store to the probe in a function raises the IRQ: the function's
+ * block stops after it, before its RET, and the dispatcher takes the
+ * interrupt, as the interpreter.
+ */
+static const uint32_t irq_call[] = {
+	X9_PROBE,                                   /* movz x9, #0x1000, lsl #16 */
+	0x52800021,                                 /* mov w1, #1 */
+	0xd50342ff,                                 /* msr daifclr, #2 */
+	0xd2800282,                                 /* mov x2, #20 */
+	ADD_X5,                                     /* 1: add x5, x5, #1 */
+	0xd1000442,                                 /* sub x2, x2, #1 */
+	0xf100285f,                                 /* cmp x2, #10 */
+	0x54000041,                                 /* b.ne 2f */
+	0x94000008,                                 /* bl h */
+	0xb5ffff62,                                 /* 2: cbnz x2, 1b */
+	WFI,                                        /* wfi */
+	UDF,        UDF, UDF, UDF, UDF, 0xb9000521, /* h: str w1, [x9, #4] */
+	RET,                                        /* ret */
+};
+
+static void test_indirect_irq(void)
+{
+	Pair p;
+
+	for (int run = 0; run < 2; run++) {
+		PAIR_INIT(&p, 1, irq_call);
+		CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[6], 10);
+		CHECK_EQ(p.jit.c[0]->x[11], 1);
+		CHECK_EQ(p.jit.c[0]->x[5], 20);
+		pair_free(&p);
+	}
+}
+
+/*
+ * A flush leaves the blocks that it forgot in their places, with their
+ * chains: the tables must be emptied before a block reads them. A cache
+ * of one to four blocks, emptied at most translations, on one core and
+ * on two that share it; and a flush between turns (as by the machine's
+ * reset), after which the loop's blocks are translated again.
+ */
+static void test_indirect_flush(void)
+{
+	Pair p;
+
+	for (size_t blocks = 1; blocks <= 4; blocks++)
+		for (unsigned cores = 1; cores <= 2; cores++)
+			for (int run = 0; run < 2; run++) {
+				calls_init(&p, cores, blocks, 5);
+				CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+				for (unsigned i = 0; i < cores; i++)
+					CHECK_EQ(p.jit.c[i]->x[0], 5);
+				if (cores == 1)
+					CHECK(table_ok(&p.jit, 0));
+				pair_free(&p);
+			}
+
+	calls_init(&p, 1, 1024, 3);
+	CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+	jit_cache_flush(p.jit.jit);
+	resume(&p, 0, CODE + 4);
+	BOTH(&p, s, s->c[0]->x[1] = 2);
+	CHECK_EQ(RUN_LONG(&p), MACHINE_STOP_IDLE);
+	CHECK_EQ(p.jit.jit->translations, 7 + 7);
+	CHECK(table_ok(&p.jit, 0));
+	pair_free(&p);
+}
+
 int main(void)
 {
 	alarm(60); /* a mutant may loop in translated code */
@@ -2550,6 +2860,12 @@ int main(void)
 	RUN_TEST(test_chain_link);
 	RUN_TEST(test_chain_fall);
 	RUN_TEST(test_chain_flush);
+	RUN_TEST(test_indirect_calls);
+	RUN_TEST(test_indirect_misses);
+	RUN_TEST(test_indirect_misaligned);
+	RUN_TEST(test_indirect_pages);
+	RUN_TEST(test_indirect_irq);
+	RUN_TEST(test_indirect_flush);
 	return test_summary();
 }
 

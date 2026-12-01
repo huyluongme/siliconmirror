@@ -836,6 +836,7 @@ static bool branch_register(Arm64Jit *j, uint32_t insn)
 		store_const(j, x_off(30), j->pc + 4);
 	x64_mov_rr(j->e, X64_64, X64_RDI, X64_RBX);
 	x64_call(j->e, (uintptr_t)arm64_branch_addr);
+	/* RAX keeps the PC for the block's indirect exit (jit.c). */
 	x64_store(j->e, X64_64, X64_RBX, OFF(pc), X64_RAX);
 	j->pc_set = true;
 	return true;

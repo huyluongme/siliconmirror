@@ -369,6 +369,12 @@ typedef struct Arm64SysRegs {
 #define ARM64_PAGE_ENTRIES 64 /* for each kind of access; a power of 2 */
 enum { ARM64_PAGE_FETCH, ARM64_PAGE_READ, ARM64_PAGE_WRITE, ARM64_PAGE_KINDS };
 
+/*
+ * The entries of a core's table of recent JIT blocks (jit.c): 4096, 32KB
+ * a core, a power of 2. A choice of this model, measured in phase 3e.3.
+ */
+#define ARM64_JIT_TABLE 4096
+
 typedef struct Arm64Page {
 	uint64_t va;   /* of the page */
 	uint64_t pa;   /* of the page */
@@ -485,6 +491,13 @@ typedef struct Arm64Cpu {
 	 */
 	uint64_t jit_limit;
 	struct JitExit *jit_exit;
+	/*
+	 * The blocks that the dispatcher found last, each in the entry of its
+	 * virtual address (bits 13:2), or NULL; emptied when the cache's
+	 * count of flushes is no longer jit_flushes (phase 3e.3).
+	 */
+	struct JitBlock *jit_table[ARM64_JIT_TABLE];
+	uint64_t jit_flushes;
 } Arm64Cpu;
 
 /*
