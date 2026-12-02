@@ -282,16 +282,9 @@ void arm64_drop_write_page_all_pes(Arm64Cpu *c, uint64_t pa)
 {
 	Machine *m = c->cpu.machine;
 
-	for (unsigned i = 0; i < m->num_cpus; i++) {
-		Arm64Page *pages;
-
-		if (m->cpus[i]->ops != &arm64_ops)
-			continue;
-		pages = arm64_cpu_of(m->cpus[i])->pages[ARM64_PAGE_WRITE];
-		for (unsigned j = 0; j < ARM64_PAGE_ENTRIES; j++)
-			if (pages[j].pa == pa)
-				pages[j].host = NULL;
-	}
+	for (unsigned i = 0; i < m->num_cpus; i++)
+		if (m->cpus[i]->ops == &arm64_ops)
+			arm64_page_drop(arm64_cpu_of(m->cpus[i]), ARM64_PAGE_WRITE, pa);
 }
 
 unsigned arm64_exclusive_pes;

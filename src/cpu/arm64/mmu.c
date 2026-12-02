@@ -187,21 +187,68 @@ bool arm64_branch_addr_fixed(unsigned el, uint64_t target)
 	return untag(regime_of(el), target) == target;
 }
 
+_Static_assert(ARM64_PAGE_KINDS *ARM64_PAGE_ENTRIES <= 0x10000,
+               "Arm64Used.index holds an entry's index in 16 bits");
+_Static_assert(ARM64_TLB_ENTRIES <= ARM64_USED_MAX,
+               "Arm64Cpu.tlb_used lists every entry of the TLB");
+
+/* Note that entry index of a table was filled (see Arm64Used). */
+static void used_add(Arm64Used *u, unsigned index)
+{
+	if (u->num < ARM64_USED_MAX)
+		u->index[u->num] = (uint16_t)index;
+	if (u->num <= ARM64_USED_MAX)
+		u->num++;
+}
+
 void arm64_tlb_flush(Arm64Cpu *c)
 {
-	memset(c->tlb, 0, sizeof(c->tlb));
-	memset(c->pages, 0, sizeof(c->pages));
+	Arm64Page *pages = &c->pages[0][0];
+
+	for (unsigned i = 0; i < c->tlb_used.num; i++)
+		c->tlb[c->tlb_used.index[i]] = (Arm64TlbEntry){0};
+	c->tlb_used.num = 0;
+	if (c->pages_used.num > ARM64_USED_MAX)
+		memset(c->pages, 0, sizeof(c->pages));
+	else
+		for (unsigned i = 0; i < c->pages_used.num; i++)
+			pages[c->pages_used.index[i]] = (Arm64Page){0};
+	c->pages_used.num = 0;
+}
+
+void arm64_page_drop(Arm64Cpu *c, unsigned kind, uint64_t pa)
+{
+	Arm64Page *pages = &c->pages[0][0];
+	unsigned first = kind * ARM64_PAGE_ENTRIES;
+
+	if (c->pages_used.num > ARM64_USED_MAX) {
+		for (unsigned i = first; i < first + ARM64_PAGE_ENTRIES; i++)
+			if (pages[i].pa == pa)
+				pages[i].host = NULL;
+		return;
+	}
+	for (unsigned i = 0; i < c->pages_used.num; i++) {
+		unsigned index = c->pages_used.index[i];
+
+		if (index - first < ARM64_PAGE_ENTRIES && pages[index].pa == pa)
+			pages[index].host = NULL;
+	}
 }
 
 uint8_t *arm64_page_fill(Arm64Cpu *c, unsigned kind, uint64_t va, unsigned el,
                          uint64_t pa, uint8_t attr)
 {
-	Arm64Page *p = &c->pages[kind][(va >> 12) & (ARM64_PAGE_ENTRIES - 1)];
+	unsigned index = (unsigned)(va >> 12) & (ARM64_PAGE_ENTRIES - 1);
+	Arm64Page *p = &c->pages[kind][index];
 	Bus *bus = c->cpu.machine->bus;
 	uint8_t *host = bus_ram_pointer(bus, pa & ~(uint64_t)0xfff, 0x1000);
 
 	if (host == NULL || (kind == ARM64_PAGE_WRITE && bus_ram_watched(bus, pa)))
 		return NULL;
+	if (!p->used) {
+		p->used = true;
+		used_add(&c->pages_used, kind * ARM64_PAGE_ENTRIES + index);
+	}
 	p->va = va & ~(uint64_t)0xfff;
 	p->pa = pa & ~(uint64_t)0xfff;
 	p->host = host;
@@ -479,6 +526,8 @@ static Arm64Exec translate_enabled(Arm64Cpu *c, uint64_t va, unsigned regime,
 	if (result != ARM64_EXEC_OK || t->fault != ARM64_FAULT_NONE)
 		return result;
 	walked.tag = tag;
+	if (e->tag == 0)
+		used_add(&c->tlb_used, tlb_index(key));
 	*e = walked;
 	return ARM64_EXEC_OK;
 }

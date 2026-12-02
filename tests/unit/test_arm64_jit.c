@@ -2140,7 +2140,8 @@ static void test_watched_store(void)
 	run_same(&p, 1, B_SELF, __LINE__);
 	ldst_apply(&p, &st);
 	run_same(&p, 2, STR_X0_X1, __LINE__); /* fills the entry */
-	entry = &p.jit.c[0]->pages[ARM64_PAGE_WRITE][(other >> 12) & 63];
+	entry = &p.jit.c[0]->pages[ARM64_PAGE_WRITE]
+	                          [(other >> 12) & (ARM64_PAGE_ENTRIES - 1)];
 	CHECK_EQ(entry->va, other);
 	CHECK(entry->host != NULL);
 
@@ -2399,14 +2400,14 @@ static void test_chain_drop(void)
  * changes, and A, linked to Y's block, must go where the interpreter
  * goes; on two cores that map T each its own way, the links are shared.
  * T is the next page, or page 0x7e: its number has no bit in common
- * with A's, and its entry in a page cache (0x3e) all six bits of the
- * index.
+ * with A's, nor its entry in a page cache (0x7e) with A's (0x80).
  */
-#define PG_T (CODE + 0x1000)      /* the next page */
-#define PG_T2 (CODE - 0x2000)     /* page 0x7e, under A's page 0x80 */
-#define PG_Y (CODE + 0x3000)      /* its code adds 1 */
-#define PG_Z (CODE + 0x4000)      /* adds 1000 */
-#define PG_FAR(t) ((t) + 0x40000) /* the same entry of a page cache as t */
+#define PG_T (CODE + 0x1000)  /* the next page */
+#define PG_T2 (CODE - 0x2000) /* page 0x7e, under A's page 0x80 */
+#define PG_Y (CODE + 0x3000)  /* its code adds 1 */
+#define PG_Z (CODE + 0x4000)  /* adds 1000 */
+/* The same entry of a page cache as t. */
+#define PG_FAR(t) ((t) + ((uint64_t)ARM64_PAGE_ENTRIES << 12))
 
 /* B at from, to to. */
 static uint32_t b_to(uint64_t from, uint64_t to)

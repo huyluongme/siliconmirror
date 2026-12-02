@@ -660,6 +660,12 @@ static inline const Arm64Page *arm64_page_find(const Arm64Cpu *c, unsigned kind,
  */
 uint8_t *arm64_page_fill(Arm64Cpu *c, unsigned kind, uint64_t va, unsigned el,
                          uint64_t pa, uint8_t attr);
+
+/*
+ * Forget the page at pa, a multiple of 4KB, in the page cache of kind:
+ * an access there translates again, and fills the entry anew.
+ */
+void arm64_page_drop(Arm64Cpu *c, unsigned kind, uint64_t pa);
 uint64_t arm64_branch_addr(const Arm64Cpu *c, uint64_t target);
 bool arm64_branch_addr_fixed(unsigned el, uint64_t target);
 

@@ -744,6 +744,136 @@ static void test_tlb(void)
 	machine_destroy(m);
 }
 
+/* Whether every entry of the page caches of c is as a core starts. */
+static bool pages_empty(const Arm64Cpu *c)
+{
+	static const Arm64Page empty;
+
+	for (unsigned k = 0; k < ARM64_PAGE_KINDS; k++)
+		for (unsigned i = 0; i < ARM64_PAGE_ENTRIES; i++)
+			if (memcmp(&c->pages[k][i], &empty, sizeof(empty)) != 0)
+				return false;
+	return true;
+}
+
+_Static_assert(ARM64_USED_MAX < ARM64_PAGE_KINDS * ARM64_PAGE_ENTRIES,
+               "test_used() overflows the list of the page caches");
+
+/* Fill the entry of va in the page cache of kind, at EL1, with pa. */
+static void fill(Arm64Cpu *c, unsigned kind, uint64_t va, uint64_t pa)
+{
+	CHECK(arm64_page_fill(c, kind, va, 1, pa, 0xff) != NULL);
+}
+
+/*
+ * The entries filled since the TLB last emptied (Arm64Used, phase 3g):
+ * each listed once, all of them cleared when the TLB empties, the whole
+ * page cache when the list overflowed; a page dropped from one kind of
+ * page cache only.
+ */
+static void test_used(void)
+{
+	static const Arm64TlbEntry unused;
+	const uint64_t far = (uint64_t)ARM64_PAGE_ENTRIES << 12;
+	Arm64Cpu *c;
+	Machine *m = machine(&c);
+	unsigned num;
+
+	/* The TLB: an entry listed when a walk fills it, not when it refills. */
+	mmu_on(m, c, 1, false);
+	map(m, 0x1000, PAGE(0x5000));
+	map(m, 0x1000 + ARM64_TLB_ENTRIES * 0x1000, PAGE(0x6000));
+	num = c->tlb_used.num;
+	maps(c, 0x1000, 1, 0x5000);
+	CHECK_EQ(c->tlb_used.num, num + 1);
+	CHECK_EQ(c->tlb_used.index[num], 1);
+	maps(c, 0x1000 + ARM64_TLB_ENTRIES * 0x1000, 1, 0x6000);
+	CHECK_EQ(c->tlb_used.num, num + 1);
+	arm64_tlb_flush(c);
+	CHECK_EQ(c->tlb_used.num, 0);
+	for (unsigned i = 0; i < ARM64_TLB_ENTRIES; i++)
+		CHECK(memcmp(&c->tlb[i], &unused, sizeof(unused)) == 0);
+	maps(c, 0x1000, 1, 0x5000);
+	CHECK_EQ(c->tlb_used.num, 1);
+
+	/* A page cache entry: listed once, when filled from RAM. */
+	arm64_tlb_flush(c);
+	fill(c, ARM64_PAGE_READ, 0x3000, 0x5000);
+	fill(c, ARM64_PAGE_READ, 0x3000 + far, 0x6000);
+	CHECK_EQ(c->pages_used.num, 1);
+	CHECK_EQ(c->pages_used.index[0], ARM64_PAGE_READ * ARM64_PAGE_ENTRIES + 3);
+	CHECK(arm64_page_fill(c, ARM64_PAGE_FETCH, 0x4000, 1, 0x200000, 0xff) ==
+	      NULL);
+	CHECK_EQ(c->pages_used.num, 1);
+	fill(c, ARM64_PAGE_FETCH, 0x3000, 0x6000);
+	fill(c, ARM64_PAGE_WRITE, 0x3000, 0x6000);
+	fill(c, ARM64_PAGE_WRITE, 0, 0x7000);
+	CHECK_EQ(c->pages_used.num, 4);
+	CHECK_EQ(c->pages_used.index[3], ARM64_PAGE_WRITE * ARM64_PAGE_ENTRIES);
+
+	/* A drop forgets the page in its kind of page cache only. */
+	arm64_page_drop(c, ARM64_PAGE_READ, 0x7000);
+	CHECK(c->pages[ARM64_PAGE_WRITE][0].host != NULL);
+	arm64_page_drop(c, ARM64_PAGE_WRITE, 0x5000);
+	arm64_page_drop(c, ARM64_PAGE_WRITE, 0x6000);
+	CHECK(c->pages[ARM64_PAGE_WRITE][3].host == NULL);
+	CHECK(c->pages[ARM64_PAGE_WRITE][0].host != NULL);
+	CHECK(c->pages[ARM64_PAGE_READ][3].host != NULL);
+	CHECK(c->pages[ARM64_PAGE_FETCH][3].host != NULL);
+	arm64_page_drop(c, ARM64_PAGE_FETCH, 0x6000);
+	CHECK(c->pages[ARM64_PAGE_FETCH][3].host == NULL);
+	CHECK(c->pages[ARM64_PAGE_READ][3].host != NULL);
+	arm64_page_drop(c, ARM64_PAGE_READ, 0x6000); /* the first listed */
+	CHECK(c->pages[ARM64_PAGE_READ][3].host == NULL);
+
+	/* Emptied: each entry as at the start, listed again when filled. */
+	arm64_tlb_flush(c);
+	CHECK_EQ(c->pages_used.num, 0);
+	CHECK(pages_empty(c));
+	fill(c, ARM64_PAGE_READ, 0x3000, 0x5000);
+	CHECK_EQ(c->pages_used.num, 1);
+
+	/*
+	 * More entries than the list holds, from fetch entry 5 on: it
+	 * overflows, and stays so; nothing is written past the list.
+	 */
+	arm64_tlb_flush(c);
+	for (unsigned n = 0; n <= ARM64_USED_MAX; n++) {
+		unsigned i = n + 5;
+
+		fill(c, i / ARM64_PAGE_ENTRIES,
+		     (uint64_t)(i % ARM64_PAGE_ENTRIES) << 12, 0x5000);
+	}
+	CHECK_EQ(c->pages_used.num, ARM64_USED_MAX + 1);
+	CHECK_EQ(c->pages_used.index[ARM64_USED_MAX - 1], ARM64_USED_MAX + 4);
+	fill(c, ARM64_PAGE_WRITE, 0x3000, 0x6000);
+	fill(c, ARM64_PAGE_WRITE, 0x5000, 0x5000);
+	fill(c, ARM64_PAGE_WRITE, 0, 0x7000);
+	CHECK_EQ(c->pages_used.num, ARM64_USED_MAX + 1);
+	arm64_page_drop(c, ARM64_PAGE_WRITE, 0x5000);
+	CHECK(c->pages[ARM64_PAGE_WRITE][5].host == NULL);
+	CHECK(c->pages[ARM64_PAGE_WRITE][3].host != NULL);
+	CHECK(c->pages[ARM64_PAGE_FETCH][5].host != NULL);
+	arm64_page_drop(c, ARM64_PAGE_READ, 0x7000);
+	CHECK(c->pages[ARM64_PAGE_WRITE][0].host != NULL);
+	arm64_tlb_flush(c);
+	CHECK_EQ(c->pages_used.num, 0);
+	CHECK(pages_empty(c));
+
+	/* A full TLB: every entry listed, and cleared. */
+	mmu_on(m, c, 1, false);
+	for (uint64_t i = 0; i < ARM64_TLB_ENTRIES; i++)
+		map(m, i << 12, PAGE(0x5000));
+	for (uint64_t i = 0; i < ARM64_TLB_ENTRIES; i++)
+		maps(c, i << 12, 1, 0x5000);
+	CHECK_EQ(c->tlb_used.num, ARM64_TLB_ENTRIES);
+	arm64_tlb_flush(c);
+	CHECK_EQ(c->tlb_used.num, 0);
+	for (unsigned i = 0; i < ARM64_TLB_ENTRIES; i++)
+		CHECK(memcmp(&c->tlb[i], &unused, sizeof(unused)) == 0);
+	machine_destroy(m);
+}
+
 /*
  * Instructions come straight from the page of the last fetch (fetch() in
  * cpu.c), past the MMU. What changes the translation, the level, the
@@ -1560,7 +1690,9 @@ static void test_registers(void)
 		registers(c, el, false);
 		c->sys.sctlr[el > 1 ? el : 1] &= ~ARM64_SCTLR_M;
 		*regs[i].field = regs[i].value ^ 2;
-		c->tlb[7].tag = 1;
+		c->tlb[7].tag = 1; /* and listed, as a walk fills it */
+		c->tlb_used.index[0] = 7;
+		c->tlb_used.num = 1;
 		step(m, c, msr(regs[i].encoding, 1));
 		if (c->pc != CODE + 4 || *regs[i].field != regs[i].value ||
 		    c->tlb[7].tag != 0) {
@@ -1765,6 +1897,7 @@ int main(void)
 	RUN_TEST(test_el1_ranges);
 	RUN_TEST(test_permissions);
 	RUN_TEST(test_tlb);
+	RUN_TEST(test_used);
 	RUN_TEST(test_fetch_page);
 	RUN_TEST(test_aborts);
 	RUN_TEST(test_branch_addr);

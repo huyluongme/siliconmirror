@@ -365,9 +365,30 @@ typedef struct Arm64SysRegs {
 	uint64_t impdef[ARM64_MAX_IMPDEF]; /* as listed in config.model */
 } Arm64SysRegs;
 
-/* A 4KB page of RAM that an access at el translated. */
-#define ARM64_PAGE_ENTRIES 64 /* for each kind of access; a power of 2 */
+/*
+ * A 4KB page of RAM that an access at el translated. The entries for
+ * each kind of access, a power of 2: 256, 8KB, indexed by VA[19:12].
+ * A choice of this model, measured in phase 3g: with 64 the kernel's
+ * pages evicted each other, 34 M of the Linux session's 39 M fills;
+ * 256 ran it fastest, 512 and 1024 as fast within the noise, 2048
+ * slower.
+ */
+#define ARM64_PAGE_ENTRIES 256
 enum { ARM64_PAGE_FETCH, ARM64_PAGE_READ, ARM64_PAGE_WRITE, ARM64_PAGE_KINDS };
+
+/*
+ * The entries of a table, the TLB or the page cache, filled since it was
+ * last emptied, so that emptying it clears only those (phase 3g): every
+ * TLBI empties the tables of every core, about 200 K times in the Linux
+ * session, and few of their entries are in use then. num counts up to
+ * ARM64_USED_MAX + 1, which means more than the list holds: then the
+ * whole table is cleared.
+ */
+#define ARM64_USED_MAX 256
+typedef struct Arm64Used {
+	uint16_t index[ARM64_USED_MAX];
+	unsigned num;
+} Arm64Used;
 
 /*
  * The entries of a core's table of recent JIT blocks (jit.c): 4096, 32KB
@@ -381,6 +402,7 @@ typedef struct Arm64Page {
 	uint8_t *host; /* its bytes in host memory, or NULL: no page */
 	unsigned el;   /* whose permissions the translation checked */
 	bool device;   /* Device memory: unaligned data accesses fault */
+	bool used;     /* in Arm64Cpu.pages_used */
 } Arm64Page;
 
 /*
@@ -474,14 +496,17 @@ typedef struct Arm64Cpu {
 	unsigned pa_bits;
 	bool granule_4k, granule_16k, granule_64k;
 	Arm64TlbEntry tlb[ARM64_TLB_ENTRIES];
+	Arm64Used tlb_used; /* the entries whose tag is not 0, all of them */
 
 	/*
 	 * 4KB pages of RAM that fetches, reads and writes translated, so
 	 * that the next accesses there skip the MMU and the bus. What
 	 * translates them changes only with the TLB, so that emptying the
-	 * TLB empties these too (see internal.h).
+	 * TLB empties these too (see internal.h). pages_used lists entry i
+	 * of kind k as k * ARM64_PAGE_ENTRIES + i.
 	 */
 	Arm64Page pages[ARM64_PAGE_KINDS][ARM64_PAGE_ENTRIES];
+	Arm64Used pages_used;
 
 	/*
 	 * The JIT (jit.c): the turn's limit of Cpu.executed, which a block
