@@ -274,7 +274,7 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
 - `jit_insn.c` gives an instruction x86-64 code of its own when it
   covers it (phase 3b: the integer data processing instructions but
   CRC32, and the branches; phase 3c: the loads and stores of the
-  general-purpose registers, so far),
+  general-purpose registers; phase 3f: MRS, below),
   decoded as the interpreter decodes it; every other instruction, and
   every UNDEFINED encoding, is a call of the interpreter's step without
   its fetch (`arm64_step_insn()`). The guest's registers stay in
@@ -317,6 +317,17 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
   its table when the cache was flushed since (`Arm64Cpu.jit_flushes`),
   before it reads it: a flush leaves the forgotten blocks' chains in
   place, over code that is written again.
+- MRS (phase 3f). A read of a system register that is only a field of
+  `Arm64Cpu` at the block's Exception level and PSTATE.SP, with no
+  control that could trap it, is one load and one store
+  (`arm64_sysreg_plain_read()`, beside `access_sysreg()` in
+  `sysreg.c`, holds the rule): TPIDR_EL0..EL3, TPIDRRO_EL0, SP_EL0
+  while PSTATE.SP is 1, and the others of that kind. MRS CNTVCT_EL0
+  and CNTPCT_EL0 call `arm64_jit_count()`, which counts the pending
+  instructions for the read and writes Xt, or, when CNTKCTL_EL1 or
+  CNTHCTL_EL2 traps it, sends the instruction to its slow path, where
+  the interpreter takes the trap. Every other MRS, and every MSR (it
+  ends the block), calls the interpreter.
 - A load or a store has a fast path in the block and a slow path out of
   line. The fast path reads or writes host memory when the interpreter's
   own page cache (`Arm64Cpu.pages`) holds the page for this kind of

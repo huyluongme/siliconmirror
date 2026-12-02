@@ -383,6 +383,26 @@ best of 2 for the Linux session; each pair run alternately):
   about as much as the loop's whole block; chaining removes it for
   direct branches, with the dispatcher's return and call.
 
+### Phase 3d: measured again after 3e.3 (2026-12-01, at 5d1d567)
+
+The same doubling of the flag code (the second set_nzcv() in R8-R11,
+so the result stays right; test_cond() twice), release, -jit on,
+alternating, best of 3 (the Linux session of 2): loop 0.233 -> 0.336 s
+(+44 %), U-Boot -clock virtual 10.30 -> 10.70 s (+4 %, near the noise),
+the Linux session 25.57 -> 26.48 s (+4 %). Lazy NZCV can save at most
+about 4 % of the sessions.
+
+What the dispatcher and block_step() still do, by gprof (`build/prof`)
+on the Linux session with -jit on: 378 M calls of arm64_step_insn(), of
+which 320 M are arm64_exec_sysreg(). A throwaway count of the encodings
+there (all at EL1, the kernel): MRS SP_EL0 165 M (`current`), MRS
+TPIDR_EL1 78 M (the per-cpu offset), MRS CNTVCT_EL0 76 M (the delay
+loops); DAIF, CNTPCT_EL0 and CTR_EL0 under 2 M together. A bare-metal
+loop with one MRS per iteration (100 M iterations, -jit on, best of 3;
+0.248 s with a MOV in its place): SP_EL0 2.53 s, TPIDR_EL1 2.86 s,
+CNTVCT_EL0 1.94 s, so 23, 26 and 17 ns each through block_step(). For
+the session that is about 7 s of 25.5 s (28 %), far more than the flags.
+
 ## Phase 3e: the plan agreed with the owner (2026-11-30)
 
 The owner chose 3e before 3d. A throwaway tally of how blocks end
@@ -622,3 +642,63 @@ branch to a register now says so), 4 equivalent: `fetch_entry(1)` for
 `fetch_entry(0)` (the same page); the page mask -0xfff for -0x1000 (bit
 0 of a PC that matched a block's VA is 0); `- offsetof(Arm64Page, va)`
 (0); `n--` after the last miss label.
+
+## Phase 3f: MRS in the JIT (2026-12-01, agreed and done)
+
+Why: the measure after 3e.3 ("Phase 3d: measured again after 3e.3"):
+320 M MRS in the Linux session cost about 28 % of it through
+block_step(); the flags at most 4 %. The owner chose this before 3d.
+
+- MSR stays the interpreter's: 0.6 M in the session (DAIF), and it
+  ends its block, so the dispatcher sees a newly unmasked interrupt.
+- A plain read: sysreg.c answers, for an MRS at an Exception level
+  with a PSTATE.SP, whether it only reads a field of Arm64Cpu, and
+  which: the register's table entry is KIND_FIELD with no flag that
+  acts on a read (EL0_UMA, EL0_UCT, the TRAP_* ones), the level is at
+  least its min_el, and neither the PMU nor the debug block owns it
+  nor TIDCP can trap it (CRn 11, 15); or it is SP_EL0 while PSTATE.SP
+  is 1. One function holds the rule beside access_sysreg(), so the two
+  cannot part. Covers TPIDR_EL0..EL3, TPIDRRO_EL0, SP_EL0 and the other
+  fields without traps. The code: one load from RBX + offset, one
+  store into Xt (none for XZR). Else the interpreter, as now.
+- The counts, MRS CNTVCT_EL0 and CNTPCT_EL0: timer.c's
+  arm64_timer_read_count() splits into the trap check and the value;
+  jit.c's arm64_jit_count(c, insn, pending) gives 0 when a trap applies,
+  else counts the pending instructions only for the read (as
+  block_slow() does), writes Xt and gives 1. The code calls it and
+  jumps to the instruction's slow path on 0: the interpreter then takes
+  the trap with the PC and the count stored.
+- Tests (test_arm64_sysreg.c, test_arm64_timer.c, test_arm64_jit.c):
+  the rule for each flag, min_el, SP_EL0 under both PSTATE.SP, an
+  owned or TIDCP encoding; the code at EL0 and EL1 against the
+  interpreter, Rt 31, a read mid-block sees the instructions before it,
+  CNTVOFF_EL2, each trap of the counts (EL0 without CNTKCTL_EL1's
+  enables, CNTPCT at EL1 without CNTHCTL_EL2.EL1PCTEN) with ELR and
+  the count right; byte-identical boot logs.
+- Measure: the MRS loops of the 3d measure, U-Boot -clock virtual, the
+  Linux session (estimate: about 6-7 s of 25.5 s). Mutation on the
+  changed lines.
+
+Done as planned (the redundant XZR test in the code went: store_x()
+skips register 31 already). Measured (release, -jit on, master 5d1d567
+as A against 3f as B, alternated, best of 3, the Linux session best of
+2): the MRS loops of 100 M iterations, MOV 0.246 / 0.253 s, SP_EL0
+2.503 / 0.245 s, TPIDR_EL1 2.642 / 0.247 s, CNTVCT_EL0 2.158 / 1.546 s;
+U-Boot -clock virtual 10.09 / 8.95 s; the Linux session 25.01 /
+17.71 s (-29 %); the 200 M loop 0.234 s both. The interpreter, one run
+each: U-Boot 39.68 s (34.00 s in the 3e.2 measure), the Linux session
+129.68 s; so the JIT runs U-Boot 3.8-4.4 times and Linux 7.3 times as
+fast as the interpreter. Boot logs unchanged.
+
+What CNTVCT still costs (about 13 ns a read): the call and, in the
+BCM2836 local block, counter_read(), two 128-bit mul_div_floor_ns()
+for the edges of the 19.2 MHz counter. A follow-up, not agreed: keep
+the last edge in the local block and step from it.
+
+Mutation perf14: 127 mutants, 116 killed, then 4 more after three test
+gaps were closed (a read left to the slow path: the test checks
+JitCache.slow; MSR CNTVCT_EL0, which the MRS check keeps from the
+count's code; the core in RDI, which an ADDS before the read clobbers),
+2 removed with the XZR test, 5 equivalent (the encoding one bit wider
+where uint16_t drops it, 4; a non-zero result where only zero is
+tested).

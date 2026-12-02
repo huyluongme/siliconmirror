@@ -66,7 +66,10 @@ bit is fixed in the class (bit 24 of ADR, bit 21 of shifted register),
 or where `sign_extend64()` masks it off; a shortcut whose general path
 gives the same result (MOV through ORR with XZR, no ADD of 0); a mask
 loop to 16 (bit 16 is never selected); the packing of a key whose
-fields only need to stay apart. A board's leaks in its failure paths: `main()` still holds
+fields only need to stay apart. MRS in the JIT (perf14): the
+system register's encoding read one bit wider (bit 21, L) where the
+cast to `uint16_t` drops it; another non-zero result where the code
+only tests for zero. A board's leaks in its failure paths: `main()` still holds
 the pointer in `BoardOptions`, so LeakSanitizer sees it reachable.
 What only root can reach (a real TAP device's flags, a read-only open)
 is checked by hand, not in CI.
@@ -112,6 +115,10 @@ JIT indirect exits (perf13): a lookup that only saves time (the
 dispatcher's table before the cache's hash) gives the same results
 without it; a test sees it by what it keeps: an exact copy of a block
 put in the entry must still be there after the run.
+A JIT call whose argument setup is deleted can pass when the register
+still holds the value by chance (RDI holds the core after another
+call): put an instruction whose code clobbers it (ADDS, for its flags)
+before the one under test.
 
 Mutation testing does not prove a model right: a
 misread datasheet passes it. Real software (U-Boot, Linux) is the
