@@ -16,6 +16,8 @@
  * stay with the interpreter (x86's CRC32 instruction is CRC-32C only);
  * and the branches: B, BL, B.cond, CBZ, CBNZ, TBZ, TBNZ, BR, BLR and RET;
  * the barriers and hints that do nothing in this model (phase 3e.1);
+ * MRS of the registers that are fields of the core with no trap on
+ * their read, and of the counts CNTPCT_EL0 and CNTVCT_EL0 (phase 3f);
  * the loads and stores of the general-purpose registers: the load/store
  * register classes (all the addressing modes, the unprivileged forms,
  * the prefetches), the literal loads and the pairs. The SIMD&FP forms
@@ -46,6 +48,7 @@
  */
 
 #include "cpu/arm64/jit.h"
+#include "cpu/arm64/sysreg.h"
 #include "util/bits.h"
 
 #define OFF ARM64_JIT_OFF
@@ -865,6 +868,57 @@ static bool system_nop(uint32_t insn)
 	}
 }
 
+/* A jump to the slow path of the instruction being translated. */
+static void slow_jump(Arm64Jit *j, X64Cond cond)
+{
+	Arm64JitSlow *s = &j->slow[j->num_slow];
+
+	s->from[s->jumps++] = x64_jcc(j->e, cond);
+}
+
+/* The end of the code of insn, which has a slow path. */
+static void slow_end(Arm64Jit *j, uint32_t insn)
+{
+	Arm64JitSlow *s = &j->slow[j->num_slow++];
+
+	s->back = j->e->pos;
+	s->insn = insn;
+	s->pc = j->pc;
+	s->pending = j->pending;
+}
+
+/*
+ * MRS (phase 3f): of a register that is a field of the core, whose read
+ * nothing traps at this Exception level and PSTATE.SP (sysreg.c's
+ * arm64_sysreg_plain_read()), Xt = the field; of CNTPCT_EL0 or
+ * CNTVCT_EL0, a call of arm64_jit_count() (jit.c), with the slow path
+ * when the read traps. The interpreter executes the others.
+ */
+static bool system_read(Arm64Jit *j, uint32_t insn)
+{
+	uint16_t encoding = (uint16_t)field32(insn, 20, 5);
+	unsigned t = field32(insn, 4, 0);
+	size_t offset;
+
+	if ((insn & 0xfff00000) != 0xd5300000) /* MRS: L 1, op0 1x */
+		return false;
+	if (encoding == ARM64_CNTPCT_EL0 || encoding == ARM64_CNTVCT_EL0) {
+		x64_mov_rr(j->e, X64_64, X64_RDI, X64_RBX);
+		x64_mov_ri(j->e, X64_RSI, insn);
+		x64_mov_ri(j->e, X64_RDX, j->pending);
+		x64_call(j->e, (uintptr_t)arm64_jit_count);
+		x64_test_rr(j->e, X64_32, X64_RAX, X64_RAX);
+		slow_jump(j, X64_E);
+		slow_end(j, insn);
+		return true;
+	}
+	if (!arm64_sysreg_plain_read(j->el, j->sp_sel, insn, &offset))
+		return false;
+	x64_load(j->e, X64_64, X64_RAX, X64_RBX, (int32_t)offset);
+	store_x(j, t, X64_RAX); /* none for XZR */
+	return true;
+}
+
 /* Data Processing -- Immediate, as arm64_exec_dp_imm(). */
 static bool dp_imm(Arm64Jit *j, uint32_t insn)
 {
@@ -939,7 +993,7 @@ static bool branch_sys(Arm64Jit *j, uint32_t insn)
 	if (op0 == 2) /* 010, with bits 25:24 = 00 */
 		return field32(insn, 25, 24) == 0 && conditional_branch(j, insn);
 	if (field32(insn, 25, 22) == 4) /* 1101010100 */
-		return system_nop(insn);
+		return system_nop(insn) || system_read(j, insn);
 	return bit32(insn, 25) && branch_register(j, insn); /* 110 */
 }
 
@@ -967,25 +1021,6 @@ static bool branch_sys(Arm64Jit *j, uint32_t insn)
 #define PAGE_SHIFT 5
 _Static_assert(sizeof(Arm64Page) == 1u << PAGE_SHIFT,
                "an Arm64Page is 32 bytes");
-
-/* A jump to the slow path of the instruction being translated. */
-static void slow_jump(Arm64Jit *j, X64Cond cond)
-{
-	Arm64JitSlow *s = &j->slow[j->num_slow];
-
-	s->from[s->jumps++] = x64_jcc(j->e, cond);
-}
-
-/* The end of the code of insn, which has a slow path. */
-static void slow_end(Arm64Jit *j, uint32_t insn)
-{
-	Arm64JitSlow *s = &j->slow[j->num_slow++];
-
-	s->back = j->e->pos;
-	s->insn = insn;
-	s->pc = j->pc;
-	s->pending = j->pending;
-}
 
 /* One access of the code: a register, or a pair of registers. */
 typedef struct MemAccess {

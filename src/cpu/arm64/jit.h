@@ -74,6 +74,7 @@ typedef struct Arm64Jit {
 	 * is always the same one.
 	 */
 	unsigned el;
+	bool sp_sel;      /* PSTATE.SP */
 	int32_t sp;       /* the stack pointer's displacement from RBX */
 	uint64_t pc;      /* the address of the instruction being translated */
 	bool pc_set;      /* a branch to a register stored the PC */
@@ -102,5 +103,13 @@ typedef struct Arm64Jit {
  * UNDEFINED.
  */
 bool arm64_jit_insn(Arm64Jit *j, uint32_t insn);
+
+/*
+ * From jit.c, for the code of MRS of CNTPCT_EL0 or CNTVCT_EL0, insn, with
+ * pending instructions before it that the block has not counted: 0 when
+ * the MRS traps, which its slow path then takes; else Xt = the count at
+ * that instruction, and 1.
+ */
+int arm64_jit_count(Arm64Cpu *c, uint32_t insn, uint64_t pending);
 
 #endif /* SMIRROR_CPU_ARM64_JIT_H */

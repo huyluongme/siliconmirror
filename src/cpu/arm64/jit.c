@@ -170,6 +170,20 @@ static int block_slow(Arm64Cpu *c, uint32_t insn, uint64_t pc, uint64_t pending)
 	return 1;
 }
 
+int arm64_jit_count(Arm64Cpu *c, uint32_t insn, uint64_t pending)
+{
+	uint16_t encoding = (uint16_t)field32(insn, 20, 5);
+	uint64_t count;
+
+	if (arm64_timer_count_trap(c, encoding) != 0)
+		return 0;
+	c->cpu.executed += pending;
+	count = arm64_timer_count(c, encoding);
+	c->cpu.executed -= pending;
+	set_x(c, field32(insn, 4, 0), count);
+	return 1;
+}
+
 /* What the code of a block for c depends on besides its addresses. */
 static uint32_t block_flags(const Arm64Cpu *c)
 {
@@ -374,6 +388,7 @@ static void emit_block(X64Emitter *e, const Arm64Cpu *c, JitBlock *b,
 	 */
 	Arm64Jit j = {.e = e,
 	              .el = c->el,
+	              .sp_sel = c->sp_sel,
 	              .sp = ARM64_JIT_OFF(sp_el) +
 	                    8 * (int32_t)(c->sp_sel ? c->el : 0),
 	              .pc = c->pc};

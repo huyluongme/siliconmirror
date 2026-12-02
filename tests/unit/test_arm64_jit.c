@@ -21,6 +21,7 @@
  * The programs were assembled with GNU as (aarch64-linux-gnu-as).
  */
 
+#include "core/counter.h"
 #include "core/machine.h"
 #include "cpu/arm64/cpu.h"
 #include "cpu/arm64/internal.h"
@@ -51,6 +52,7 @@ typedef struct Side {
 	Machine *m;
 	Arm64Cpu *c[MAX_CORES];
 	JitCache *jit; /* NULL on the interpreter's side */
+	SystemCounter counter;
 } Side;
 
 typedef struct Pair {
@@ -111,6 +113,24 @@ static const uint32_t irq_handler[] = {
 #define SEVL 0xd50320bf     /* sevl */
 #define X9_PROBE 0xd2a20009 /* movz x9, #0x1000, lsl #16 */
 
+/* A system counter whose count is the time in nanoseconds. */
+static uint64_t counter_read(void *ctx, uint64_t now)
+{
+	(void)ctx;
+	return now;
+}
+
+static uint64_t counter_time_of(void *ctx, uint64_t now, uint64_t count)
+{
+	(void)ctx;
+	return count < now ? now : count;
+}
+
+static const SystemCounterOps counter_ops = {
+	.read = counter_read,
+	.time_of = counter_time_of,
+};
+
 static void put(Side *s, uint64_t pa, const uint32_t *words, size_t n)
 {
 	for (size_t i = 0; i < n; i++)
@@ -124,9 +144,11 @@ static void put(Side *s, uint64_t pa, const uint32_t *words, size_t n)
 static void side_init(Side *s, unsigned cores, size_t code_size,
                       size_t max_blocks)
 {
-	Arm64Config config = {.reset_pc = CODE, .highest_el = 3};
+	Arm64Config config = {
+		.reset_pc = CODE, .highest_el = 3, .counter = &s->counter};
 
 	s->m = machine_create();
+	system_counter_init(&s->counter, &counter_ops, NULL);
 	CHECK_EQ(bus_map_ram(s->m->bus, "ram", 0, 0x100000), BUS_OK);
 	CHECK_EQ(bus_map_mmio(s->m->bus, "probe", PROBE, 0x1000, &probe_ops, s),
 	         BUS_OK);
@@ -1052,15 +1074,39 @@ static const InsnClass classes[] = {
 
 /*
  * The instructions that jit_insn.c leaves to the interpreter in the
- * classes it covers: CRC32 and CRC32C, MRS, CLREX, WFE, WFI, SEV and
- * SEVL.
+ * classes it covers: CRC32 and CRC32C, CLREX, WFE, WFI, SEV and SEVL;
+ * MRS has its own rule, native().
  */
 static bool left(uint32_t insn)
 {
 	return (insn & 0x7fe0e000) == 0x1ac04000 ||
-	       (insn & 0xfff00000) == 0xd5300000 ||
 	       (insn & 0xfffff0ff) == 0xd503305f || insn == WFE || insn == WFI ||
 	       insn == SEV || insn == SEVL;
+}
+
+/* MRS of CNTPCT_EL0 or CNTVCT_EL0, with any Rt. */
+static bool reads_count(uint32_t insn)
+{
+	return (insn & 0xffffffe0) == 0xd53be020 ||
+	       (insn & 0xffffffe0) == 0xd53be040;
+}
+
+/*
+ * Whether the block for el and sp_sel has code of its own for insn, of a
+ * class that jit_insn.c covers, which the interpreter executed at EL1
+ * without an exception when executed: an MRS when it reads a count or
+ * reads a field by sysreg.c's rule (phase 3f; test_mrs() checks the rule
+ * on registers one by one), any other instruction when the interpreter
+ * executed it and jit_insn.c does not leave it.
+ */
+static bool native(uint32_t insn, unsigned el, bool sp_sel, bool executed)
+{
+	size_t offset;
+
+	if ((insn & 0xfff00000) == 0xd5300000)
+		return reads_count(insn) ||
+		       arm64_sysreg_plain_read(el, sp_sel, insn, &offset);
+	return executed && !left(insn);
 }
 
 /* WFE and WFI, which may halt the core: test_system_mid() runs them. */
@@ -1090,8 +1136,9 @@ static uint32_t encoding(unsigned k)
 
 /*
  * MRS, hints and barriers in the middle of a block (phase 3e.1): one
- * block from the first MRS to the B, where the barriers, NOP, YIELD, the
- * ADDs and the B have code of their own, the rest is the interpreter's.
+ * block from the first MRS to the B, where the MRS of CNTVCT_EL0 (phase
+ * 3f), the barriers, NOP, YIELD, the ADDs and the B have code of their
+ * own, the rest is the interpreter's (MRS of NZCV among them).
  * WFE goes on, as SEVL set the Event Register; WFI halts the core.
  */
 static const uint32_t system_mid[] = {
@@ -1127,10 +1174,168 @@ static void test_system_mid(void)
 		if (run == 1) {
 			CHECK_EQ(p.jit.jit->translations, 1);
 			CHECK(block(&p, CODE + 4) && block(&p, CODE + 4)->count == 14);
-			CHECK(block(&p, CODE + 4) && block(&p, CODE + 4)->native == 8);
+			CHECK(block(&p, CODE + 4) && block(&p, CODE + 4)->native == 9);
 		}
 		pair_free(&p);
 	}
+}
+
+/*
+ * MRS of registers one by one (phase 3f), from random states at each
+ * Exception level and PSTATE.SP: the same as the interpreter, and code
+ * of its own exactly at the levels given. That of SP_EL0 only while it
+ * is not the stack pointer; the counts always, their traps in the slow
+ * path; a register with a trap on its read (SCTLR_EL1: TRVM; CTR_EL0:
+ * UCT), one that is no field (MIDR_EL1, SP_EL1, CNTFRQ_EL0), the PMU's
+ * and the debug block's never.
+ */
+#define NEVER 4
+
+static void test_mrs(void)
+{
+	static const struct {
+		uint32_t insn;
+		unsigned min_el; /* code of its own from this level, or NEVER */
+		bool sp_el0;     /* and only with PSTATE.SP 1 */
+	} regs[] = {
+		{0xd5384101, 1, true},      /* mrs x1, sp_el0 */
+		{0xd538d082, 1, false},     /* mrs x2, tpidr_el1 */
+		{0xd53bd043, 0, false},     /* mrs x3, tpidr_el0 */
+		{0xd53bd064, 0, false},     /* mrs x4, tpidrro_el0 */
+		{0xd53cd045, 2, false},     /* mrs x5, tpidr_el2 */
+		{0xd53ed046, 3, false},     /* mrs x6, tpidr_el3 */
+		{0xd53bd05f, 0, false},     /* mrs xzr, tpidr_el0 */
+		{0xd538c00e, 1, false},     /* mrs x14, vbar_el1 */
+		{0xd53c402f, 2, false},     /* mrs x15, elr_el2 */
+		{0xd53be047, 0, false},     /* mrs x7, cntvct_el0 */
+		{0xd53be028, 0, false},     /* mrs x8, cntpct_el0 */
+		{0xd53be05f, 0, false},     /* mrs xzr, cntvct_el0 */
+		{0xd5381009, NEVER, false}, /* mrs x9, sctlr_el1 */
+		{0xd538000a, NEVER, false}, /* mrs x10, midr_el1 */
+		{0xd53b9c0b, NEVER, false}, /* mrs x11, pmcr_el0 */
+		{0xd530024c, NEVER, false}, /* mrs x12, mdscr_el1 */
+		{0xd53b002d, NEVER, false}, /* mrs x13, ctr_el0 */
+		{0xd53c4110, NEVER, false}, /* mrs x16, sp_el1 */
+		{0xd53be011, NEVER, false}, /* mrs x17, cntfrq_el0 */
+		{0xd51be047, NEVER, false}, /* msr cntvct_el0, x7: UNDEFINED */
+	};
+	Pair p;
+
+	diff_init(&p);
+	BOTH(&p, s, s->c[0]->sys.sctlr[1] = 0); /* CTR_EL0 traps at EL0 */
+	for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
+		check_insn(&p, regs[i].insn);
+		for (unsigned el = 0; el < 4; el++)
+			for (unsigned sp_sel = 0; sp_sel < 2; sp_sel++)
+				check_native(&p, el, sp_sel, regs[i].insn,
+				             el >= regs[i].min_el &&
+				                 (sp_sel || !regs[i].sp_el0));
+	}
+	pair_free(&p);
+}
+
+/*
+ * The counts in the middle of a block: each read sees the instructions
+ * before it, CNTVCT_EL0 is CNTPCT_EL0 less CNTVOFF_EL2, and the block
+ * counts each instruction once, with no slow path. The code of a count
+ * passes the core in RDI itself. The interpreter executes the first ADD,
+ * whose fetch fills the fetch page cache; the block starts after it.
+ * (Only the long run gives the distances: see test_time().)
+ */
+static const uint32_t counts[] = {
+	ADD_X0,     /* add x0, x0, #1 */
+	0xb1000400, /* adds x0, x0, #1: its flags' code changes RDI */
+	0xd53be047, /* mrs x7, cntvct_el0 */
+	0xd53be028, /* mrs x8, cntpct_el0 */
+	ADD_X0,     /* add x0, x0, #1 */
+	0xd53be05f, /* mrs xzr, cntvct_el0 */
+	WFI,        /* wfi */
+};
+
+static void test_counts(void)
+{
+	Pair p;
+
+	for (int run = 0; run < 2; run++) {
+		PAIR_INIT(&p, 1, counts);
+		BOTH(&p, s, s->c[0]->timer.cntvoff_el2 = 0x1000);
+		CHECK_EQ(run ? RUN_LONG(&p) : RUN_SMALL(&p), MACHINE_STOP_IDLE);
+		CHECK_EQ(p.jit.c[0]->x[0], 3);
+		if (run == 1) {
+			CHECK_EQ(p.jit.c[0]->x[8] - p.jit.c[0]->x[7], 0x1001);
+			CHECK_EQ(p.jit.c[0]->x[8], 3 * MACHINE_NS_PER_INSN);
+			CHECK(block(&p, CODE + 4) && block(&p, CODE + 4)->native == 5);
+			CHECK_EQ(p.jit.jit->slow, 0); /* no read left to the interpreter */
+		}
+		pair_free(&p);
+	}
+}
+
+/*
+ * The traps of the counts, which the code of a block meets at run time:
+ * at EL0 without the enables of CNTKCTL_EL1, to EL1; CNTPCT_EL0 at EL0
+ * and EL1 without CNTHCTL_EL2.EL1PCTEN, to EL2. The block, ADD, ADD, the
+ * MRS, ADD, B, has code for each of them; a trap ends it after the
+ * ADDs, and the core runs the B . at the vector.
+ */
+static void test_count_traps(void)
+{
+	static const struct {
+		unsigned el;
+		uint32_t mrs;
+		uint64_t kctl, hctl;
+		unsigned target; /* 0 for none */
+	} cases[] = {
+		{0, 0xd53be048, 0, 1, 1}, /* mrs x8, cntvct_el0 */
+		{0, 0xd53be048, 2, 0, 0},
+		{0, 0xd53be028, 0, 1, 1}, /* mrs x8, cntpct_el0 */
+		{0, 0xd53be028, 1, 0, 2},
+		{0, 0xd53be028, 1, 1, 0},
+		{1, 0xd53be028, 0, 0, 2},
+		{1, 0xd53be028, 0, 1, 0},
+		{1, 0xd53be048, 0, 0, 0},
+		{2, 0xd53be028, 0, 0, 0},
+	};
+	uint32_t code[] = {ADD_X0, ADD_X0, 0, ADD_X0, B_SELF};
+	Pair p;
+
+	diff_init(&p);
+	BOTH(&p, s, put(s, VECTORS + 0x400, &code[4], 1));
+	for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+		unsigned t = cases[i].target, el = cases[i].el;
+		const JitBlock *b;
+
+		code[2] = cases[i].mrs;
+		warm(&p, el);
+		BOTH(&p, s, {
+			Arm64Cpu *c = s->c[0];
+
+			put(s, CODE, code, ARRAY_SIZE(code));
+			c->el = el;
+			c->sp_sel = true;
+			c->pc = CODE;
+			c->x[0] = 0;
+			c->x[8] = 0x5555;
+			c->timer.cntkctl_el1 = cases[i].kctl;
+			c->timer.cnthctl_el2 = cases[i].hctl;
+			c->sys.esr[1] = c->sys.esr[2] = 0;
+		});
+		jit_cache_flush(p.jit.jit);
+		run_both(&p, 5, cases[i].mrs, __LINE__);
+		b = jit_cache_find(p.jit.jit, CODE, CODE, ARM64_JIT_FLAGS(el, true));
+		CHECK(b != NULL && b->native == 5);
+		CHECK_EQ(p.jit.c[0]->x[0], t != 0 ? 2 : 3);
+		CHECK_EQ(p.jit.c[0]->el, t != 0 ? t : el);
+		if (t != 0) {
+			CHECK_EQ(p.jit.c[0]->x[8], 0x5555);
+			CHECK_EQ(p.jit.c[0]->sys.elr[t], CODE + 8);
+			CHECK_EQ(EC(p.jit.c[0]->sys.esr[t]), 0x18);
+			CHECK_EQ(p.interp.c[0]->sys.elr[t], CODE + 8);
+		} else {
+			CHECK_EQ(p.jit.c[0]->x[8], p.interp.c[0]->x[8]);
+		}
+	}
+	pair_free(&p);
 }
 
 /* Encodings of each class. */
@@ -1150,10 +1355,9 @@ static void test_insns(void)
 
 			if (waits(insn))
 				continue;
-			executed = check_insn(&p, insn);
-			executed = executed && classes[k].covered && !left(insn);
-			check_native(&p, 1, false, insn, executed);
-			check_native(&p, 1, true, insn, executed);
+			executed = check_insn(&p, insn) && classes[k].covered;
+			check_native(&p, 1, false, insn, native(insn, 1, false, executed));
+			check_native(&p, 1, true, insn, native(insn, 1, true, executed));
 		}
 		if (test_failures != failures)
 			fprintf(stderr, "class %s: %d failures\n", classes[k].name,
@@ -2848,6 +3052,9 @@ int main(void)
 	RUN_TEST(test_conditions);
 	RUN_TEST(test_blocks);
 	RUN_TEST(test_system_mid);
+	RUN_TEST(test_mrs);
+	RUN_TEST(test_counts);
+	RUN_TEST(test_count_traps);
 	RUN_TEST(test_loads_stores);
 	RUN_TEST(test_fast_path);
 	RUN_TEST(test_watched_store);
