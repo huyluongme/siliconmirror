@@ -702,3 +702,72 @@ count's code; the core in RDI, which an ADDS before the read clobbers),
 2 removed with the XZR test, 5 equivalent (the encoding one bit wider
 where uint16_t drops it, 4; a non-zero result where only zero is
 tested).
+
+## The probe after 3f (2026-12-02, at 8addcb7)
+
+What the dispatcher and the slow paths still do, by throwaway counters
+(release, -jit on; the patch is not kept) and gprof (`build/prof`), and
+what three throwaway changes gain (release, -jit on, alternated, best
+of 3, smirror's own time by /usr/bin/time; master: U-Boot -clock
+virtual 7.9 s, the Linux session of tests/linux/session.txt 15.1-15.4 s;
+the session's counts vary a little between runs, since drive types by
+the host's clock).
+
+- The page cache (Arm64Page, 64 entries a kind, indexed by VA[17:12])
+  thrashes in the Linux session: 39 M fills, 34 M of them evicting a
+  valid entry of another page (fetch 8.0 M, read 25.2 M, write 0.8 M);
+  each a slow path or a dispatcher step and a TLB lookup or walk. 191 K
+  TLBI empty all 4 cores (778 K arm64_tlb_flush()), a TLB (6 KB) and a
+  page cache (6 KB) each time. 1024 entries a kind: 9 M fills, but the
+  session went 15.1 -> 16.7 s, the memset of 96 KB at each flush.
+  1024 entries and a flush that clears only the entries filled since the
+  last one (a list of their indexes, the whole array when it overflows;
+  the scan of arm64_drop_write_page_all_pes() over the same list):
+  15.44 -> 13.99 s (-9 %), U-Boot unchanged (7.9 s).
+- The counter: U-Boot makes 290 M reads of CNTPCT, the Linux session
+  76 M of CNTVCT. Doing the read path twice in arm64_jit_count() (the
+  trap check and arm64_timer_count(), so through machine_now(),
+  system_counter_read(), counter_read()): U-Boot 7.96 -> 10.67 s, so
+  about 9 ns and 2.7 s (a third of U-Boot) for the reads, and about
+  0.7 s (5 %) of the Linux session. Keeping counter_read()'s last
+  value until the next edge of the 19.2 MHz clock gained nothing:
+  U-Boot's loop between reads runs longer than an edge (52 ns, 52
+  instructions at MACHINE_NS_PER_INSN 1), so each read crosses one.
+- The dispatcher in the Linux session: 20.6 M blocks called, 6.7 M turns,
+  15.3 M interpreter steps because the next block does not fit in what
+  is left of the turn (about 2.3 a turn), 9.9 M because the fetch page
+  cache misses (above).
+- block_step() in the Linux session, 9.6 M: loads and stores without code
+  of their own 5.5 M (the exclusives, LDAR, STLR), SYS 1.56 M (DC ZVA
+  about 0.95 M, 8 bus_write() each; TLBI 0.19 M), MRS that is not
+  plain 0.89 M, MSR 0.76 M, MSR DAIFSet/Clr 0.71 M, ERET 37 K.
+- The slow paths in the Linux session, 33.8 M: a page cache miss
+  24.9 M, MMIO or a watched page 3.1 M, a store while a monitor is in
+  the Exclusive Access state 3.5 M.
+
+## Phase 3g: the page cache (2026-12-02, agreed and done)
+
+Why: the probe above; the owner chose it, then 3h (the counter reads),
+before 3d.
+
+- `ARM64_PAGE_ENTRIES` 64 -> 256 (VA[19:12]). Measured with the lists
+  below (release, -jit on, alternated, best of 3, two rounds; the
+  machine was noisy, 1-2 s between runs of one binary): the Linux
+  session, master 14.91 / 16.15 s, 256 13.54 / 13.39 s, 512 13.53 /
+  13.71 s, 1024 13.81 / 15.54 s, 2048 14.78 s; U-Boot -clock virtual
+  7.8-8.0 s for all. 256 is the smallest of the fastest.
+- `Arm64Used` (cpu.h): each core lists the TLB entries and the page cache
+  entries filled since the TLB last emptied; arm64_tlb_flush() clears
+  those only, the whole page cache when its list (256) overflowed. The
+  TLB's list cannot overflow (256 entries, a static assert). A page
+  cache entry is listed once (`Arm64Page.used`), a TLB entry when its
+  tag was 0. arm64_page_drop() (mmu.c), for the JIT's watched pages,
+  scans the same list, or the kind's whole array after an overflow.
+- Tests: test_used() in test_arm64_mmu.c (listed once, not for a page
+  that is not RAM, a refill of the entry, the flush, the overflow and
+  its saturation, a drop that keeps the other kinds); the JIT tests'
+  PG_FAR now follows ARM64_PAGE_ENTRIES.
+
+Against the interpreter, after 3g (same build, -jit off once, on best
+of 3): U-Boot 37.39 -> 8.37 s (4.5 times), the Linux session 120.59 ->
+14.86 s (8.1 times). The boot logs are byte-identical to 3f's.
