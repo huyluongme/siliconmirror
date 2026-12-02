@@ -494,14 +494,19 @@ void arm64_set_event_register(Arm64Cpu *c);
  * -1 if it is UNDEFINED; the caller has checked the lowest Exception
  * level and whether the register is read-only. arm64_timer_read_count()
  * executes MRS of CNTPCT_EL0 or CNTVCT_EL0, which arm64_timer_trap()
- * leaves to it. arm64_timer_read() and arm64_timer_write() access a
- * register without checks; they return false for an encoding that is not
- * a Generic Timer register.
+ * leaves to it: arm64_timer_count_trap() gives where that MRS traps to,
+ * 0 if it does not, and arm64_timer_count() the value it reads, at the
+ * time of the instructions that c->cpu.executed counts (the JIT's
+ * arm64_jit_count() uses the two). arm64_timer_read() and
+ * arm64_timer_write() access a register without checks; they return
+ * false for an encoding that is not a Generic Timer register.
  */
 bool arm64_timer_init(Arm64Cpu *c);
 void arm64_timer_reset(Arm64Cpu *c);
 int arm64_timer_trap(const Arm64Cpu *c, uint16_t encoding, bool read);
 Arm64Exec arm64_timer_read_count(Arm64Cpu *c, uint32_t insn);
+unsigned arm64_timer_count_trap(const Arm64Cpu *c, uint16_t encoding);
+uint64_t arm64_timer_count(const Arm64Cpu *c, uint16_t encoding);
 bool arm64_timer_read(Arm64Cpu *c, uint16_t encoding, uint64_t *value);
 bool arm64_timer_write(Arm64Cpu *c, uint16_t encoding, uint64_t value);
 
@@ -540,6 +545,17 @@ void arm64_pmu_reset(Arm64Cpu *c);
  * for an encoding that the model does not implement.
  */
 Arm64Exec arm64_exec_sysreg(Arm64Cpu *c, uint32_t insn);
+
+/*
+ * For the JIT: whether insn, an MRS executed at Exception level el with
+ * PSTATE.SP sp_sel, does nothing but copy the 64-bit field of Arm64Cpu at
+ * *offset into Xt, whatever the other state of the core: a register held
+ * in a field, with no control that traps its read, read at its lowest
+ * Exception level or above; or SP_EL0 while it is not the current stack
+ * pointer. False for anything else, which the interpreter executes.
+ */
+bool arm64_sysreg_plain_read(unsigned el, bool sp_sel, uint32_t insn,
+                             size_t *offset);
 uint64_t arm64_model_value(const Arm64Cpu *c, uint16_t encoding);
 Arm64Exec arm64_exec_msr_imm(Arm64Cpu *c, uint32_t insn);
 void arm64_sysreg_reset(Arm64Cpu *c);

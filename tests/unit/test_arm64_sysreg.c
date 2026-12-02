@@ -719,6 +719,89 @@ static void test_direct_access(void)
 	destroy(c);
 }
 
+/*
+ * arm64_sysreg_plain_read(), the JIT's rule for MRS (phase 3f). Over all
+ * the encodings of MRS, at each Exception level and PSTATE.SP: an MRS it
+ * calls a plain read is no PMU or debug register, and reads its field
+ * even with every control that can trap a read set (the first failure
+ * ends the sweep). Then registers one by one.
+ */
+static bool plain(unsigned el, bool sp_sel, uint32_t insn, size_t want)
+{
+	size_t offset = 0;
+
+	return arm64_sysreg_plain_read(el, sp_sel, insn, &offset) && offset == want;
+}
+
+static bool never_plain(unsigned el, bool sp_sel, uint32_t insn)
+{
+	size_t offset;
+
+	return !arm64_sysreg_plain_read(el, sp_sel, insn, &offset);
+}
+
+#define OF(field) offsetof(Arm64Cpu, field)
+
+static void test_plain_read(void)
+{
+	Arm64Cpu *c = make_a53(0x80000000);
+	int failures = test_failures;
+	unsigned found = 0;
+
+	c->sys.scr_el3 = ARM64_SCR_NS;
+	c->sys.hcr_el2 = ARM64_HCR_TID1 | ARM64_HCR_TID2 | ARM64_HCR_TID3 |
+	                 ARM64_HCR_TACR | ARM64_HCR_TVM | ARM64_HCR_TRVM |
+	                 ARM64_HCR_TIDCP;
+	c->sys.cptr_el2 = ARM64_CPTR_TCPAC;
+	c->sys.cptr_el3 = ARM64_CPTR_TCPAC;
+	c->sys.mdcr_el3 = ARM64_MDCR_TDA;
+	c->sys.sctlr[1] = 0;  /* UMA and UCT: EL0 traps */
+	c->sys.cpacr_el1 = 0; /* FP traps */
+	for (uint32_t enc = 0x8000; enc <= 0xffff; enc++)
+		for (unsigned k = 0; k < 8 && test_failures == failures; k++) {
+			uint32_t insn = mrs((uint16_t)enc, 0);
+			size_t offset;
+			uint64_t *field, saved;
+
+			if (!arm64_sysreg_plain_read(k >> 1, k & 1, insn, &offset))
+				continue;
+			found++;
+			CHECK(offset + 8 <= sizeof(Arm64Cpu));
+			CHECK(!arm64_pmu_owns((uint16_t)enc));
+			CHECK(!arm64_debug_owns((uint16_t)enc));
+			field = (uint64_t *)((char *)c + offset);
+			saved = *field;
+			*field = UINT64_C(0x0123456789abcdef) ^ enc;
+			c->el = k >> 1;
+			c->sp_sel = k & 1;
+			c->x[0] = 0;
+			CHECK_EQ(arm64_execute(c, insn), ARM64_EXEC_OK);
+			CHECK_EQ(c->x[0], UINT64_C(0x0123456789abcdef) ^ enc);
+			*field = saved;
+		}
+	CHECK(found > 100);
+
+	CHECK(plain(0, false, mrs(ARM64_TPIDR_EL0, 0), OF(sys.tpidr[0])));
+	CHECK(plain(0, false, mrs(ARM64_TPIDRRO_EL0, 3), OF(sys.tpidrro_el0)));
+	CHECK(plain(1, false, mrs(ARM64_TPIDR_EL1, 0), OF(sys.tpidr[1])));
+	CHECK(never_plain(0, true, mrs(ARM64_TPIDR_EL1, 0)));
+	CHECK(plain(2, false, mrs(ARM64_HCR_EL2, 0), OF(sys.hcr_el2)));
+	CHECK(never_plain(1, true, mrs(ARM64_HCR_EL2, 0)));
+	/* SP_EL0 only while it is not the stack pointer, from EL1. */
+	CHECK(plain(1, true, mrs(ARM64_SP_EL0, 0), OF(sp_el[0])));
+	CHECK(plain(3, true, mrs(ARM64_SP_EL0, 0), OF(sp_el[0])));
+	CHECK(never_plain(1, false, mrs(ARM64_SP_EL0, 0)));
+	CHECK(never_plain(0, true, mrs(ARM64_SP_EL0, 0)));
+	/* A trap on the read; no field; MSR; not in the table. */
+	CHECK(never_plain(1, true, mrs(ARM64_SCTLR_EL1, 0)));
+	CHECK(never_plain(1, true, mrs(ARM64_MIDR_EL1, 0)));
+	CHECK(never_plain(0, true, mrs(ARM64_CNTVCT_EL0, 0)));
+	CHECK(never_plain(2, true, mrs(ARM64_SP_EL1, 0)));
+	CHECK(never_plain(0, true, msr(ARM64_TPIDR_EL0, 0)));
+	CHECK(never_plain(3, true, mrs(ARM64_SYSREG(3, 0, 15, 0, 0), 0)));
+	destroy(c);
+}
+
 int main(void)
 {
 	RUN_TEST(test_encodings);
@@ -739,5 +822,6 @@ int main(void)
 	RUN_TEST(test_cluster);
 	RUN_TEST(test_impdef_limit);
 	RUN_TEST(test_direct_access);
+	RUN_TEST(test_plain_read);
 	return test_summary();
 }

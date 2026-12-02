@@ -555,6 +555,35 @@ static Arm64Exec access_sysreg(Arm64Cpu *c, const SysReg *r, uint32_t insn)
 	return ARM64_EXEC_OK;
 }
 
+/* The flags that act only on MSR: the rest may make an MRS trap. */
+#define WRITE_RULES (RO | EL0_RO | RMR | TLB)
+
+bool arm64_sysreg_plain_read(unsigned el, bool sp_sel, uint32_t insn,
+                             size_t *offset)
+{
+	uint16_t encoding = (uint16_t)field32(insn, 20, 5);
+	const SysReg *r = find_sysreg(encoding);
+
+	/*
+	 * arm64_exec_sysreg() checks TIDCP and asks the PMU and the debug
+	 * block before access_sysreg(), but none of their encodings is in
+	 * the table: TIDCP's have CRn 11 or 15.
+	 */
+	if ((insn & 0xfff00000) != 0xd5300000 || r == NULL)
+		return false;
+	/* What access_sysreg() and read_sysreg() check for a read. */
+	if (el < r->min_el || (r->flags & ~WRITE_RULES) != 0)
+		return false;
+	if (r->kind == KIND_SP_EL0 && sp_sel) {
+		*offset = offsetof(Arm64Cpu, sp_el[0]);
+		return true;
+	}
+	if (r->kind != KIND_FIELD)
+		return false;
+	*offset = r->offset;
+	return true;
+}
+
 static Arm64Exec access_impdef(Arm64Cpu *c, int index, uint32_t insn)
 {
 	const Arm64ImpDefReg *d = &c->config.model->impdef[index];
