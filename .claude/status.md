@@ -3,8 +3,8 @@
 Update this file at the end of every task, in the same commit as the
 work (or the next one), so a new session starts from here.
 
-- **Date:** 2026-12-02
-- **master:** 8addcb7 (phase 3f; 3g on top once committed).
+- **Date:** 2026-12-03
+- **master:** f9fb1ea (phase 3g; 3h on top once committed).
 - **Phase 3.0 done:** the profile before the JIT, in
   `.claude/knowledge/performance.md` ("Phase 3.0"): 92 % of Pi OS's host
   time is the interpreter; the guest code is flat integer, load/store
@@ -16,25 +16,21 @@ work (or the next one), so a new session starts from here.
   (`docs/boot-logs/raspi3b-raspios.log`, `tests/raspios/`).
   Networking to the host is done: `-net tap`, `-net pcap`, `-net user`
   with TCP and `hostfwd`.
-- **Last task:** performance phase 3g, the page cache. A probe after
-  3f (`.claude/knowledge/performance.md`, "The probe after 3f") found
-  34 M of the Linux session's 39 M page cache fills were conflicts in
-  the 64-entry cache, and 778 K flushes (from 191 K TLBI). The cache is
-  now 256 entries per kind, and a flush clears only the TLB and cache
-  entries filled since the last one (`Arm64Used` in cpu.h; the whole
-  table past 256 fills). Measured (release, -jit on, best of 3, two
-  rounds): the Linux session 14.9 / 16.2 -> 13.5 / 13.4 s, U-Boot
-  unchanged (about 7.8 s). Mutation perf15: 102 mutants, 5 did not
-  compile, 88 killed, 9 equivalent.
+- **Last task:** performance phase 3h, the counter reads
+  (performance.md, "Phase 3h"). The core timer keeps its last read and
+  steps edge by edge with additions; `SystemCounter.window` lets the
+  inline read path answer reads in the same edge without the indirect
+  call; machine_now(), event_queue_now(), system_counter_read() inline;
+  arm64_timer_count() checks the trap and reads in one call. Measured
+  (release, -jit on, best of 3): U-Boot 8.79 -> 6.78 s (-23 %), the
+  Linux session within the noise (about 15 s). Mutation perf16: 138
+  mutants, 1 did not compile, 128 killed, 9 equivalent.
 
 ## Next tasks
 
-1. **Next: performance phase 3h**, fast counter reads: U-Boot reads
-   the counter 290 M times, and doubling the read path cost 2.7 s
-   (performance.md, "The probe after 3f"). Step from the last edge with
-   adds instead of a multiply and divide, shorten the call chain, keep
-   the boot logs byte-identical. Then phase 3d (lazy NZCV), worth at
-   most about 4 %; `/effort xhigh` for its design.
+1. **Next: performance phase 3d** (lazy NZCV), worth at most about
+   4 % (performance.md, "Phase 3d"); `/effort xhigh` for its design.
+   Or a new probe of the Linux session first, since 3h did not move it.
 2. The console hang: typing while the kernel prints a line (see
    tests/linux/user.txt); find which side (PL011 or the guest) loops.
 3. Display (HVS channels, pixelvalves, HDMI) and USB keyboard/mouse.

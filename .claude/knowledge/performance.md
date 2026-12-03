@@ -771,3 +771,51 @@ before 3d.
 Against the interpreter, after 3g (same build, -jit off once, on best
 of 3): U-Boot 37.39 -> 8.37 s (4.5 times), the Linux session 120.59 ->
 14.86 s (8.1 times). The boot logs are byte-identical to 3f's.
+
+## Phase 3h: the counter reads (2026-12-03, agreed and done)
+
+Why: the probe after 3f; U-Boot reads CNTPCT 290 M times.
+
+- The core timer (bcm2836_local.c) keeps where the last read got to:
+  its count and accumulator, the time of the next edge with the
+  remainder of k 1e9 / hz. A read in the same edge gives the count; one
+  up to `READ_STEPS` (16) edges on steps there with additions (the
+  accumulator, the remainder, the time); any other one computes from
+  the base. A throwaway probe: U-Boot 242 M reads in the edge, 43 M
+  stepped, 121 from the base; the Linux session 19 M, 48 M, 122 K.
+- `SystemCounter.window` (counter.h): the model leaves "count C from
+  time a to b", and the inline system_counter_read() answers there
+  without the indirect call. machine_now(), event_queue_now() and
+  system_counter_read() are inline; arm64_timer_count() does the trap
+  check and the read in one call.
+- Measured (release, -jit on, alternated, best of 3): cursor alone,
+  U-Boot -clock virtual 8.83 -> 7.31 s; the window 7.37 -> 6.89 s; the
+  merged call within the noise. Master -> 3h: U-Boot 8.79 -> 6.78 s
+  (-23 %), the Linux session 15.01 -> 15.36 s and, another round,
+  15.11 -> 14.98 s: within the machine's noise (the reads were at most
+  about 5 % of it). Reading twice (a throwaway, as the probe did) still
+  cost 1.75 s in U-Boot before the window.
+- A read whose next edge is past 2^32 s, or on a clock above 2^32 Hz,
+  computes from the base and leaves the window as it was: it still
+  holds (only a change of the settings or a reset empties it).
+- Tests: test_bcm2836_local.c checks the window as well as the count,
+  since a model that never keeps a read gives the same counts:
+  test_reads (20000 reads a case against the formulas in 128 bits, six
+  settings), test_read_steps (16 edges stepped, 17 from the base),
+  test_reads_after_changes, test_reads_at_the_ends (the next edge past
+  64 bits, the last second of 2^32, 2^32 - 1 and 5e9 Hz);
+  test_counter.c (new) the window of the read path.
+- Mutation perf16: 138 mutants, 1 did not compile, 127 killed, then 1
+  of the 10 survivors after a test; 9 equivalent: read_r > hz (r == hz
+  is the same time as q + 1, r 0), now <= base_time and now >
+  window.from (the same count and window either way), now >
+  window.until in the step loop (a read on the edge fills the same
+  window), the empty windows (0, 0, 1) of init and reset, reset's
+  (0, 1, 0) and (1, 0, 0) (the count is 0 until a change, which
+  empties the window), and / MACHINE_NS_PER_INSN (1).
+
+Against the interpreter, after 3h (same build, -jit off once, on best
+of 3): U-Boot 34.80 -> 6.79 s (5.1 times), the Linux session 129.16 ->
+14.68 s (8.8 times; the interpreter run was slower than 3g's 120.59 s,
+the machine's noise, so the README keeps 8). The boot logs are
+byte-identical to 3g's.
