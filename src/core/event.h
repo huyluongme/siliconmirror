@@ -41,8 +41,11 @@ typedef struct EventQueue {
 
 void event_queue_init(EventQueue *q);
 
-/* Current virtual time. */
-uint64_t event_queue_now(const EventQueue *q);
+/* Current virtual time. Inline: the CPUs' counter reads come through here. */
+static inline uint64_t event_queue_now(const EventQueue *q)
+{
+	return q->now;
+}
 
 /* Time of the earliest pending event, or EVENT_NEVER. */
 uint64_t event_queue_next(const EventQueue *q);

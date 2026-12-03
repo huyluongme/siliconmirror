@@ -18,11 +18,6 @@ void event_queue_init(EventQueue *q)
 	q->head = NULL;
 }
 
-uint64_t event_queue_now(const EventQueue *q)
-{
-	return q->now;
-}
-
 uint64_t event_queue_next(const EventQueue *q)
 {
 	return q->head != NULL ? q->head->when : EVENT_NEVER;

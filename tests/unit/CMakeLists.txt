@@ -82,6 +82,10 @@ add_executable(test_irq test_irq.c)
 target_link_libraries(test_irq PRIVATE core)
 add_test(NAME unit.irq COMMAND test_irq)
 
+add_executable(test_counter test_counter.c)
+target_link_libraries(test_counter PRIVATE core)
+add_test(NAME unit.counter COMMAND test_counter)
+
 add_executable(test_event test_event.c)
 target_link_libraries(test_event PRIVATE core)
 add_test(NAME unit.event COMMAND test_event)

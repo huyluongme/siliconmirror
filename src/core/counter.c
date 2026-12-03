@@ -12,12 +12,8 @@ void system_counter_init(SystemCounter *sc, const SystemCounterOps *ops,
 {
 	sc->ops = ops;
 	sc->ctx = ctx;
+	system_counter_window(sc, 0, 0, 0);
 	sc->num_listeners = 0;
-}
-
-uint64_t system_counter_read(const SystemCounter *sc, uint64_t now)
-{
-	return sc == NULL ? 0 : sc->ops->read(sc->ctx, now);
 }
 
 uint64_t system_counter_time_of(const SystemCounter *sc, uint64_t now,

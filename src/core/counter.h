@@ -17,6 +17,7 @@
 #define CORE_COUNTER_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define SYSTEM_COUNTER_MAX_LISTENERS 8
@@ -44,6 +45,17 @@ typedef void (*SystemCounterListener)(void *ctx, uint64_t before,
 typedef struct SystemCounter {
 	const SystemCounterOps *ops;
 	void *ctx;
+
+	/*
+	 * A stretch of time the counter's model may leave, for the reads that
+	 * come there: from virtual time from, up to and not including until,
+	 * the count is count. Reads there do not call ops->read. Empty while
+	 * from == until: the model empties it before any change of its rate
+	 * or count (system_counter_window()).
+	 */
+	struct {
+		uint64_t from, until, count;
+	} window;
 	struct {
 		SystemCounterListener fn;
 		void *ctx;
@@ -57,9 +69,27 @@ void system_counter_init(SystemCounter *sc, const SystemCounterOps *ops,
 
 /*
  * The count at virtual time now. A NULL counter, which a CPU with no
- * system counter connected has, always reads as 0.
+ * system counter connected has, always reads as 0. Inline, with the
+ * window, as machine_now(): the CPUs read the count very often.
  */
-uint64_t system_counter_read(const SystemCounter *sc, uint64_t now);
+static inline uint64_t system_counter_read(const SystemCounter *sc,
+                                           uint64_t now)
+{
+	if (sc == NULL)
+		return 0;
+	if (now - sc->window.from < sc->window.until - sc->window.from)
+		return sc->window.count;
+	return sc->ops->read(sc->ctx, now);
+}
+
+/* Set the window: the count is count from from to until. */
+static inline void system_counter_window(SystemCounter *sc, uint64_t from,
+                                         uint64_t until, uint64_t count)
+{
+	sc->window.from = from;
+	sc->window.until = until;
+	sc->window.count = count;
+}
 
 /* See SystemCounterOps.time_of. A NULL counter never leaves 0. */
 uint64_t system_counter_time_of(const SystemCounter *sc, uint64_t now,

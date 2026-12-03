@@ -191,9 +191,17 @@ MachineStop machine_run(Machine *m, uint64_t max_insns);
  * through the same stretch of time, and this is the time of the running
  * CPU: the start of the turn, plus the time of the instructions it has
  * completed in the turn (Cpu.executed). Between turns, while events and
- * devices run, it is the time of the event queue.
+ * devices run, it is the time of the event queue. Inline: the CPUs'
+ * counter reads (hundreds of millions in a boot) come through here.
  */
-uint64_t machine_now(const Machine *m);
+static inline uint64_t machine_now(const Machine *m)
+{
+	uint64_t now = event_queue_now(&m->events);
+
+	if (m->running != NULL)
+		now += m->running->executed * MACHINE_NS_PER_INSN;
+	return now;
+}
 
 /*
  * Ask the main loop to stop as soon as the current CPU returns, with a

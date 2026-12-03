@@ -314,15 +314,6 @@ MachineStop machine_run(Machine *m, uint64_t max_insns)
 	return m->stop;
 }
 
-uint64_t machine_now(const Machine *m)
-{
-	uint64_t now = event_queue_now(&m->events);
-
-	if (m->running != NULL)
-		now += m->running->executed * MACHINE_NS_PER_INSN;
-	return now;
-}
-
 const char *machine_stop_str(MachineStop stop)
 {
 	switch (stop) {
