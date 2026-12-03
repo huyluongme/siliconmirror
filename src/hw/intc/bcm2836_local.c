@@ -27,6 +27,17 @@
  * The timer's value is only computed when read; the model keeps its
  * value and accumulator at the last change of its settings.
  *
+ * The cores read the timer very often (U-Boot's waits, hundreds of
+ * millions of times), and the reads of a core come close together in
+ * time, an edge or two apart. So a read keeps where it got to: the
+ * count and accumulator at an edge, and the time of the next edge, with
+ * the remainder of its division by hz. The next read in the same edge
+ * gives that count; one a few edges later steps there, adding to the
+ * accumulator, the remainder and the time as the edges would, instead of
+ * multiplying and dividing; any other one computes from the base and
+ * starts over there. Both ways give the same value, by the arithmetic of
+ * the formulas above.
+ *
  * Interrupt routing (sections 3.2 and 4.4 to 4.10). Each core has an
  * IRQ and an FIQ output. The interrupts of a core, its four timers, its
  * four mailboxes and its performance monitors, go to its own IRQ or FIQ,
@@ -148,6 +159,18 @@ struct Bcm2836Local {
 	uint64_t base_count;
 	uint32_t base_acc; /* the accumulator, below 2^31 */
 
+	/*
+	 * Where the last read got to (counter_read()), while the counter's
+	 * window is not empty: from its start to its end, the time of the
+	 * next edge, the timer has the window's count and the accumulator
+	 * read_acc. read_q and read_r give the next edge, edge k:
+	 * k 1e9 = read_q hz + read_r, and read_dq and read_dr one edge:
+	 * 1e9 = read_dq hz + read_dr. A change of the settings empties the
+	 * window.
+	 */
+	uint64_t read_acc;
+	uint64_t read_q, read_r, read_dq, read_dr;
+
 	uint32_t read_hold;  /* high half latched by a read of the low half */
 	uint32_t write_hold; /* low half waiting for a write of the high half */
 
@@ -222,15 +245,82 @@ static void rebase(Bcm2836Local *local, uint64_t now)
 		now = local->base_time;
 	timer_at(local, now, &local->base_count, &local->base_acc);
 	local->base_time = now;
+	system_counter_window(&local->counter, 0, 0, 0);
+}
+
+/*
+ * The edges a read steps over before it computes from the base instead:
+ * a few, since the reads of a core come an edge or two apart.
+ */
+#define READ_STEPS 16
+
+/*
+ * The timer at now, from the base, kept in the window for the next
+ * reads, unless the next edge is past 2^32 seconds (136 years) or the
+ * clock above 2^32 Hz: the window kept before, if any, stays, since it
+ * still holds.
+ */
+static uint64_t read_from_base(Bcm2836Local *local, uint64_t now)
+{
+	uint64_t hz = clock_hz(local);
+	uint64_t next = edges_at(now, hz) + 1;
+	uint64_t count;
+	uint32_t acc;
+
+	timer_at(local, now, &count, &acc);
+	if (hz > UINT32_MAX || next / hz > UINT32_MAX)
+		return count;
+
+	/* next 1e9 = (next / hz) hz 1e9 + (next % hz) 1e9, below 2^62 */
+	uint64_t part = next % hz * NS_PER_SECOND;
+
+	local->read_acc = acc;
+	local->read_q = next / hz * NS_PER_SECOND + part / hz;
+	local->read_r = part % hz;
+	local->read_dq = NS_PER_SECOND / hz;
+	local->read_dr = NS_PER_SECOND % hz;
+	system_counter_window(&local->counter, now,
+	                      local->read_q + (local->read_r != 0), count);
+	return count;
+}
+
+/* Move the kept read on by one edge, to the time of the next edge. */
+static void read_step(Bcm2836Local *local)
+{
+	uint64_t hz = clock_hz(local);
+	SystemCounter *sc = &local->counter;
+	uint64_t count = sc->window.count;
+
+	local->read_acc += local->prescaler;
+	if (local->read_acc >= PRESCALER_ONE) {
+		local->read_acc -= PRESCALER_ONE;
+		count += local->control & CONTROL_STEP2 ? 2 : 1;
+	}
+	local->read_q += local->read_dq;
+	local->read_r += local->read_dr;
+	if (local->read_r >= hz) {
+		local->read_r -= hz;
+		local->read_q++;
+	}
+	system_counter_window(sc, sc->window.until,
+	                      local->read_q + (local->read_r != 0), count);
 }
 
 static uint64_t counter_read(void *ctx, uint64_t now)
 {
-	uint64_t count;
-	uint32_t acc;
+	Bcm2836Local *local = ctx;
+	const SystemCounter *sc = &local->counter;
 
-	timer_at(ctx, now, &count, &acc);
-	return count;
+	if (now < local->base_time)
+		now = local->base_time;
+	/* Past the window, not long past: step there. */
+	if (sc->window.from != sc->window.until && now >= sc->window.from) {
+		for (unsigned i = 0; i < READ_STEPS && now >= sc->window.until; i++)
+			read_step(local);
+		if (now < sc->window.until)
+			return sc->window.count;
+	}
+	return read_from_base(local, now);
 }
 
 static uint64_t counter_time_of(void *ctx, uint64_t now, uint64_t target)
@@ -646,6 +736,7 @@ void bcm2836_local_reset(Bcm2836Local *local)
 	local->base_time = now;
 	local->base_count = 0;
 	local->base_acc = 0;
+	system_counter_window(&local->counter, 0, 0, 0);
 	local->read_hold = 0;
 	local->write_hold = 0;
 	system_counter_changed(&local->counter, before, 0);

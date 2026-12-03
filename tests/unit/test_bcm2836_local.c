@@ -7,11 +7,14 @@
  * "BCM2836 ARM-local peripherals", rev 3.4.
  */
 
+#include <inttypes.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "hw/intc/bcm2836_local.h"
 #include "test.h"
+#include "util/muldiv.h"
 
 #define BASE 0x40000000
 #define CONTROL (BASE + 0x00)
@@ -54,10 +57,10 @@ static SystemCounter *counter;
 /* The IRQ and FIQ outputs for each core, as lines with no handler. */
 static IrqLine irq_out[4], fiq_out[4];
 
-static void setup(void)
+static void setup_with(const Bcm2836LocalConfig *c)
 {
 	m = machine_create();
-	local = bcm2836_local_create(m, &config);
+	local = bcm2836_local_create(m, c);
 	CHECK(m != NULL && local != NULL);
 	CHECK_EQ(bcm2836_local_map(local, m->bus, "local", BASE), BUS_OK);
 	counter = bcm2836_local_counter(local);
@@ -66,6 +69,11 @@ static void setup(void)
 		irq_init(&fiq_out[core], NULL, NULL, core);
 		bcm2836_local_connect(local, core, &irq_out[core], &fiq_out[core]);
 	}
+}
+
+static void setup(void)
+{
+	setup_with(&config);
 }
 
 /* Check the outputs: bit n of irq and fiq for core n. */
@@ -262,10 +270,226 @@ static void test_time_never_goes_back(void)
 	CHECK_EQ(system_counter_read(counter, 500), 0);
 	CHECK_EQ(system_counter_time_of(counter, 500, 0), 1000);
 	CHECK_EQ(system_counter_time_of(counter, 500, 1), 1042);
+	CHECK_EQ(system_counter_read(counter, 1100), 2); /* not from 500 */
 	m->events.now = 500;
 	wr(CONTROL, 0x200);
 	m->events.now = 1100;
 	CHECK_EQ(count(), 2 * 2); /* ticks at 1041.7 and 1093.75 */
+	teardown();
+}
+
+/*
+ * The count by the formulas of the model's comment, for a timer started
+ * at time 0 with count 0 and accumulator 0, in 128-bit arithmetic.
+ */
+static uint64_t expected(uint64_t t, uint64_t hz, uint32_t prescaler,
+                         unsigned step)
+{
+	uint128_t edges = (uint128_t)t * hz / SECOND;
+
+	return (uint64_t)((edges * prescaler) >> 31) * step;
+}
+
+/* The time of the edge after time t: ceil(k 1e9 / hz), for k edges. */
+static uint64_t next_edge(uint64_t t, uint64_t hz)
+{
+	uint128_t k = (uint128_t)t * hz / SECOND + 1;
+
+	return (uint64_t)((k * SECOND + hz - 1) / hz);
+}
+
+/* The time of edge k of the crystal: ceil(k 1e9 / hz). */
+static uint64_t crystal_edge(uint64_t k)
+{
+	return (k * SECOND + config.crystal_hz - 1) / config.crystal_hz;
+}
+
+/* The window the last read left: from, until and count. */
+static void check_window(uint64_t from, uint64_t until, uint64_t value,
+                         int line)
+{
+	if (counter->window.from != from || counter->window.until != until ||
+	    counter->window.count != value) {
+		fprintf(stderr,
+		        "%s:%d: window %" PRIu64 "-%" PRIu64 " count %" PRIu64
+		        ", not %" PRIu64 "-%" PRIu64 " count %" PRIu64 "\n",
+		        __FILE__, line, counter->window.from, counter->window.until,
+		        counter->window.count, from, until, value);
+		test_failures++;
+	}
+}
+
+#define CHECK_WINDOW(from, until, value)                                       \
+	check_window(from, until, value, __LINE__)
+
+/*
+ * Reads that come in the same edge, a few edges on, far on, back, and on
+ * an edge or just before it: the kept read (counter_read()) gives what
+ * the formulas give, for each clock, prescaler and step.
+ */
+static void test_reads(void)
+{
+	static const struct {
+		uint32_t control, prescaler;
+	} cases[] = {
+		{0, 0x80000000},     {0, 0x06aaaaab}, {0x200, 0x40000001},
+		{0x300, 0x7fffffff}, {0x100, 1},      {0, 0},
+	};
+	uint32_t seed = 1;
+
+	for (unsigned n = 0; n < sizeof cases / sizeof cases[0]; n++) {
+		uint32_t control = cases[n].control;
+		uint64_t hz = control & 0x100 ? config.apb_hz : config.crystal_hz;
+		unsigned step = control & 0x200 ? 2 : 1;
+		uint64_t t = 0;
+		unsigned bad = 0;
+
+		setup();
+		wr(CONTROL, control);
+		wr(PRESCALER, cases[n].prescaler);
+		for (unsigned i = 0; i < 20000; i++) {
+			seed = seed * 1103515245u + 12345u;
+			uint32_t r = seed >> 8;
+
+			switch (r % 10) {
+			case 0:
+			case 1:
+			case 2:
+			case 3:
+			case 4:
+				t += r / 10 % 120;
+				break;
+			case 5:
+			case 6:
+				t += r / 10 % 2000;
+				break;
+			case 7:
+				t -= t < r / 10 % 200 ? t : r / 10 % 200;
+				break;
+			case 8:
+				t = next_edge(t, hz) - (r / 10 & 1);
+				break;
+			default:
+				t += r / 10 % SECOND;
+				break;
+			}
+			uint64_t want = expected(t, hz, cases[n].prescaler, step);
+
+			/* The window holds t, up to the next edge. */
+			if (system_counter_read(counter, t) != want ||
+			    counter->window.count != want || counter->window.from > t ||
+			    counter->window.until != next_edge(t, hz))
+				bad++;
+		}
+		CHECK_EQ(bad, 0);
+		teardown();
+	}
+}
+
+/*
+ * A read a few edges on steps there: its window starts at the edge. One
+ * more than READ_STEPS (16) edges on computes from the base: its window
+ * starts at the read.
+ */
+static void test_read_steps(void)
+{
+	setup();
+	wr(PRESCALER, 0x80000000);
+	CHECK_EQ(system_counter_read(counter, 1000), 19);
+	CHECK_WINDOW(1000, crystal_edge(20), 19);
+	CHECK_EQ(system_counter_read(counter, 1100), 21);
+	CHECK_WINDOW(crystal_edge(21), crystal_edge(22), 21);
+	CHECK_EQ(system_counter_read(counter, crystal_edge(37) + 10), 37);
+	CHECK_WINDOW(crystal_edge(37), crystal_edge(38), 37); /* 16 steps */
+	CHECK_EQ(system_counter_read(counter, crystal_edge(54) + 10), 54);
+	CHECK_WINDOW(crystal_edge(54) + 10, crystal_edge(55), 54); /* 17 */
+	teardown();
+}
+
+/* A change of the settings: the next read does not step from before it. */
+static void test_reads_after_changes(void)
+{
+	setup();
+	wr(PRESCALER, 0x80000000);
+	CHECK_EQ(system_counter_read(counter, 1000), 19); /* edge 19 at 990 */
+	m->events.now = 1000;
+	wr(PRESCALER, 0x40000000);
+	CHECK_EQ(system_counter_read(counter, 1100), 20); /* 2 more edges */
+	m->events.now = 1100;
+	wr(CONTROL, 0x200);
+	CHECK_EQ(system_counter_read(counter, 1100), 20);
+	CHECK_EQ(system_counter_read(counter, 1200), 22); /* 2 more edges */
+	m->events.now = 1200;
+	wr(CONTROL, 0x100); /* 600 MHz: 0.6 edges a ns */
+	CHECK_EQ(system_counter_read(counter, 1210), 22 + 3);
+	m->events.now = 1210;
+	wr(TIMER_LS, 100);
+	wr(TIMER_MS, 0);
+	CHECK_EQ(system_counter_read(counter, 1210), 100);
+	CHECK_EQ(system_counter_read(counter, 1220), 103);
+	m->events.now = 1220;
+	bcm2836_local_reset(local);
+	CHECK_EQ(system_counter_read(counter, 1220), 0);
+	teardown();
+}
+
+/*
+ * Near the end of time, the next edge does not fit in 64 bits: reads
+ * compute from the base, and give the same count. So does a clock above
+ * 2^32 Hz, more than one edge a nanosecond.
+ */
+static void test_reads_at_the_ends(void)
+{
+	static const Bcm2836LocalConfig fast = {
+		.crystal_hz = 19200000,
+		.apb_hz = UINT64_C(5000000000),
+	};
+	static const Bcm2836LocalConfig top = {
+		.crystal_hz = 19200000,
+		.apb_hz = UINT32_MAX,
+	};
+	uint64_t t = UINT64_MAX - 10;
+	uint64_t last = UINT64_C(0xffffffff) * SECOND; /* the last second */
+
+	setup();
+	wr(PRESCALER, 0x80000000);
+	CHECK_EQ(system_counter_read(counter, t),
+	         expected(t, config.crystal_hz, 0x80000000, 1));
+	CHECK_EQ(system_counter_read(counter, t),
+	         expected(t, config.crystal_hz, 0x80000000, 1));
+	CHECK_EQ(system_counter_read(counter, t + 10),
+	         expected(t + 10, config.crystal_hz, 0x80000000, 1));
+	CHECK_WINDOW(0, 0, 0);
+
+	/* In the last second of 2^32 a window, not after it. */
+	CHECK_EQ(system_counter_read(counter, last + 1000),
+	         expected(last + 1000, config.crystal_hz, 0x80000000, 1));
+	CHECK_WINDOW(last + 1000, next_edge(last + 1000, config.crystal_hz),
+	             expected(last + 1000, config.crystal_hz, 0x80000000, 1));
+	wr(PRESCALER, 0x80000000);
+	CHECK_EQ(system_counter_read(counter, last + SECOND + 1000),
+	         expected(last + SECOND + 1000, config.crystal_hz, 0x80000000, 1));
+	CHECK_WINDOW(0, 0, 0);
+	teardown();
+
+	/* 2^32 - 1 Hz: a window, and the steps from it. */
+	setup_with(&top);
+	wr(PRESCALER, 0x80000000);
+	wr(CONTROL, 0x100);
+	for (t = 900000000; t < 900000000 + 20; t++) {
+		CHECK_EQ(system_counter_read(counter, t),
+		         expected(t, UINT32_MAX, 0x80000000, 1));
+		CHECK_EQ(counter->window.until, next_edge(t, UINT32_MAX));
+	}
+	teardown();
+
+	setup_with(&fast);
+	wr(PRESCALER, 0x80000000);
+	wr(CONTROL, 0x100);
+	for (t = 0; t < 10; t++)
+		CHECK_EQ(system_counter_read(counter, 3 * SECOND + t),
+		         15000000000 + 5 * t);
+	CHECK_WINDOW(0, 0, 0);
 	teardown();
 }
 
@@ -817,6 +1041,10 @@ int main(void)
 	RUN_TEST(test_control);
 	RUN_TEST(test_timer_access);
 	RUN_TEST(test_time_never_goes_back);
+	RUN_TEST(test_reads);
+	RUN_TEST(test_read_steps);
+	RUN_TEST(test_reads_after_changes);
+	RUN_TEST(test_reads_at_the_ends);
 	RUN_TEST(test_listeners);
 	RUN_TEST(test_not_implemented);
 	RUN_TEST(test_routing_reset);
