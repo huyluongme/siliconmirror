@@ -174,12 +174,13 @@ int arm64_jit_count(Arm64Cpu *c, uint32_t insn, uint64_t pending)
 {
 	uint16_t encoding = (uint16_t)field32(insn, 20, 5);
 	uint64_t count;
+	unsigned target;
 
-	if (arm64_timer_count_trap(c, encoding) != 0)
-		return 0;
 	c->cpu.executed += pending;
-	count = arm64_timer_count(c, encoding);
+	target = arm64_timer_count(c, encoding, &count);
 	c->cpu.executed -= pending;
+	if (target != 0)
+		return 0;
 	set_x(c, field32(insn, 4, 0), count);
 	return 1;
 }

@@ -368,7 +368,8 @@ int arm64_timer_trap(const Arm64Cpu *c, uint16_t encoding, bool read)
  * debug block's; their table entries have a lowest level of EL0 and no
  * FP trap.
  */
-unsigned arm64_timer_count_trap(const Arm64Cpu *c, uint16_t encoding)
+/* Where an MRS of CNTPCT_EL0 or CNTVCT_EL0 traps to, 0 if it does not. */
+static unsigned count_trap(const Arm64Cpu *c, uint16_t encoding)
 {
 	uint64_t kctl = c->timer.cntkctl_el1;
 
@@ -384,23 +385,28 @@ unsigned arm64_timer_count_trap(const Arm64Cpu *c, uint16_t encoding)
 	return 0;
 }
 
-uint64_t arm64_timer_count(const Arm64Cpu *c, uint16_t encoding)
+unsigned arm64_timer_count(const Arm64Cpu *c, uint16_t encoding,
+                           uint64_t *count)
 {
-	uint64_t count = physical_count(c);
+	unsigned target = count_trap(c, encoding);
 
+	if (target != 0)
+		return target;
+	*count = physical_count(c);
 	if (encoding == ARM64_CNTVCT_EL0)
-		count -= virtual_offset(c);
-	return count;
+		*count -= virtual_offset(c);
+	return 0;
 }
 
 Arm64Exec arm64_timer_read_count(Arm64Cpu *c, uint32_t insn)
 {
 	uint16_t encoding = (uint16_t)field32(insn, 20, 5);
-	unsigned target = arm64_timer_count_trap(c, encoding);
+	uint64_t count;
+	unsigned target = arm64_timer_count(c, encoding, &count);
 
 	if (target != 0)
 		return arm64_sys_trap(c, target, insn);
-	set_x(c, field32(insn, 4, 0), arm64_timer_count(c, encoding));
+	set_x(c, field32(insn, 4, 0), count);
 	return ARM64_EXEC_OK;
 }
 
