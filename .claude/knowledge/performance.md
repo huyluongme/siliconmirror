@@ -819,3 +819,103 @@ of 3): U-Boot 34.80 -> 6.79 s (5.1 times), the Linux session 129.16 ->
 14.68 s (8.8 times; the interpreter run was slower than 3g's 120.59 s,
 the machine's noise, so the README keeps 8). The boot logs are
 byte-identical to 3g's.
+
+## Phase 3d: lazy NZCV, the plan (2026-12-05, agreed)
+
+Why: the doubling ("Phase 3d: measured again after 3e.3"): the flag
+code is at most about 4 % of the sessions and 44 % of the loop. Today
+a flag-setting instruction makes PSTATE.NZCV with 12 x86 instructions
+(4 SETcc, 4 shifts, 3 ORs, a store), and a condition reads it back with
+4 (load, shift, MOV, BT) that wait on that store.
+
+The idea: inside block code PSTATE.NZCV lives in the x86 form; at the
+border with C it is converted. Keeping a guest's flags in the host's
+own flag form is common in dynamic translators (general knowledge);
+this design is written from the SDM and the Arm ARM.
+
+- The image, `Arm64Cpu.jit_nzcv` (uint32_t, below 0x10000): AX as LAHF
+  and SETO AL leave it: bit 15 N (SF), bit 14 Z (ZF), bit 8 C (CF),
+  bit 0 V (OF, 0 or 1); AH's other bits as LAHF gives them (AF, PF,
+  bit 9 = 1), ignored (SDM vol. 2A LAHF: AH := SF:ZF:0:AF:0:PF:1:CF).
+  CF is always Arm's C: after a subtraction the code complements CF
+  first (CMC), so one rule holds for every producer.
+- The border: arm64_jit_run() converts nzcv to the image before it
+  calls a block and back after; block_step() converts back before the
+  interpreter and to the image after. Nothing else in C reads or writes
+  PSTATE.NZCV while block code runs: arm64_branch_addr() and
+  arm64_jit_count() do not (a trap goes to the slow path, so through
+  block_slow() and block_step()); MRS and MSR NZCV are KIND_NZCV, not
+  plain reads, so the interpreter's. Outside block code nzcv holds
+  (tests, exceptions, ERET, debug, the interpreter) and jit_nzcv means
+  nothing. Two inline functions in jit.h convert (a table of 16 one
+  way, shifts the other); jit.c's comment states the rule.
+- Producers (ADDS, SUBS, ANDS, BICS and their aliases, ADCS, SBCS,
+  CCMP, CCMN): [CMC], LAHF, SETO AL, a 16-bit store: 3 or 4
+  instructions using RAX only (today RAX, RCX, RDX, RDI). EFLAGS then
+  hold N, Z, C, V with CF = C.
+- Live flags, at translation: Arm64Jit.flags_live is true after the
+  code of a producer, false after any other instruction (code of its
+  own or a call of the interpreter) and at the start of a block (the
+  chain's room check). A consumer right after a producer uses EFLAGS.
+- Conditions (Arm ARM J1.4.3.363 ConditionHolds(); SDM vol. 1 Table
+  B-1), with CF = C: EQ E, NE NE, CS B, CC AE, MI S, PL NS, VS O, VC NO,
+  GE GE, LT L, GT G, LE LE; HI and LS: CMC, then A and BE; AL and NV:
+  CMP EAX, EAX, then E. Not live: MOVZX EAX, word [image]; ADD AL, 0x7F
+  (OF = V: 0x7F + 1 overflows, 0x7F + 0 does not); SAHF (SF, ZF, AF, PF,
+  CF from AH, OF kept; SDM vol. 2B SAHF), then the same.
+- Consumers. B.cond: skip on the negated condition, the exits as now.
+  CSEL, CSINC, CSINV, CSNEG: Rm + 1 by LEA (no flags); the restore,
+  when needed, before Rn goes into RAX; CMOV on the negated condition.
+  CCMP, CCMN: the skip path stores the constant image; flags_live false
+  after them (the two paths leave different EFLAGS). ADC, SBC(S): CF is
+  C when live, else MOVZX and BT 8 from the image.
+- The host: LAHF and SAHF in 64-bit mode need CPUID.80000001H:ECX[0]
+  (SDM vol. 2A, 2B: #UD otherwise); x86-64 processors since about 2006
+  have it (general knowledge). The JIT checks it when the cache is
+  made, and -jit on fails with its own message without it.
+- Emitter (x64.c): LAHF, SAHF, CMC, ADD AL imm8, their encodings
+  tested in test_jit_x64.c.
+- Tests (test_arm64_jit.c, against the interpreter): each producer
+  (ADDS, SUBS, ANDS, ADCS, SBCS, CCMP, CCMN at 64 and 32 bits) then
+  each consumer (B.cond, CSINC, CCMP, ADC) for the 16 conditions and
+  the edge values: right after (live), with an instruction of its own
+  between (the image in the block), with the interpreter between, and
+  in the next block (chained and through the dispatcher). The
+  conversions: the 16 values both ways. test_flags and test_conditions
+  stay.
+- Measure: release, -jit on, alternated, best of 3: the loop, U-Boot
+  -clock virtual, the Linux session. Expected: the loop about a quarter
+  faster; the sessions 2-3 %, near the noise.
+- Split: 3d.1 all of the above. 3d.2 only if a throwaway count after
+  3d.1 shows many consumers without live flags: those whose condition
+  reads one flag (EQ to VC) test its bit in memory (TEST m8, imm8: one
+  instruction instead of three).
+
+### Phase 3d.1: done (2026-12-05)
+
+As planned. CSINC and CSNEG make Rm + 1 with LEA (64 bits; a 32-bit
+CMOV takes the low half). The JIT needs CPUID.80000001H:ECX[0]:
+jit_cache_create() fails with ENOTSUP without it, and -jit on says so.
+Tests: test_jit_x64.c the encodings and a run of all 512 AH and OF
+values through ADD AL, SAHF, CMC, LAHF and SETO; test_arm64_jit.c
+test_image (the 16 values both ways) and test_flag_pairs (11 setters x
+66 readers x 4 gaps x 16 states, against the interpreter, and the
+block's count of code of its own), test_interp_flags (FCMP by the
+interpreter inside a block, then B.cond).
+
+Measured (release, -jit on, alternated with master c9d959a, smirror's
+time by /usr/bin/time): the loop best of 3 0.21 -> 0.16 s (-24 %); the
+Linux session best of 3 14.65 -> 14.15 s (-3.4 %); U-Boot -clock
+virtual best of 7 6.16 -> 5.95 s, but its runs spread 5.95-7.35 s on
+both sides: within the noise, as the doubling foretold (4 %).
+
+Mutation perf17: 152 mutants, 137 killed, then 1 of the 15 survivors
+after test_interp_flags (FCMP, the interpreter's, sets the flags in a
+block, then B.cond: block_step() must give them back in the image); 14
+equivalent: flags_live never set or flags_in never taken (the reader
+loads the same flags from the image: only slower, and the loop's -24 %
+shows the live path runs), load_zx of 15 or 17 bits (x64.c takes any
+width but 8 as 16), a 15th entry of conds[] (never read), bit 4 in the
+CCMP and B.cond condition fields (o3 and BC.cond, both turned away as
+UNDEFINED before), and the host check (cache.c's ENOTSUP, x64.c's
+CPUID test: only a host without LAHF in 64-bit mode tells them apart).

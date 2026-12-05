@@ -3,8 +3,8 @@
 Update this file at the end of every task, in the same commit as the
 work (or the next one), so a new session starts from here.
 
-- **Date:** 2026-12-03
-- **master:** f9fb1ea (phase 3g; 3h on top once committed).
+- **Date:** 2026-12-05
+- **master:** c9d959a (phase 3h); 3d.1 on top once committed.
 - **Phase 3.0 done:** the profile before the JIT, in
   `.claude/knowledge/performance.md` ("Phase 3.0"): 92 % of Pi OS's host
   time is the interpreter; the guest code is flat integer, load/store
@@ -16,21 +16,22 @@ work (or the next one), so a new session starts from here.
   (`docs/boot-logs/raspi3b-raspios.log`, `tests/raspios/`).
   Networking to the host is done: `-net tap`, `-net pcap`, `-net user`
   with TCP and `hostfwd`.
-- **Last task:** performance phase 3h, the counter reads
-  (performance.md, "Phase 3h"). The core timer keeps its last read and
-  steps edge by edge with additions; `SystemCounter.window` lets the
-  inline read path answer reads in the same edge without the indirect
-  call; machine_now(), event_queue_now(), system_counter_read() inline;
-  arm64_timer_count() checks the trap and reads in one call. Measured
-  (release, -jit on, best of 3): U-Boot 8.79 -> 6.78 s (-23 %), the
-  Linux session within the noise (about 15 s). Mutation perf16: 138
-  mutants, 1 did not compile, 128 killed, 9 equivalent.
+- **Last task:** performance phase 3d.1, lazy NZCV (performance.md,
+  "Phase 3d: lazy NZCV"). Block code keeps PSTATE.NZCV in the x86
+  flags' form (`Arm64Cpu.jit_nzcv`: LAHF, SETO AL, CMC after a
+  subtraction); a reader right after the setter uses EFLAGS, any other
+  loads them with SAHF; the dispatcher and block_step() convert at the
+  border. The JIT now needs LAHF/SAHF in 64-bit mode. Measured (release,
+  -jit on, alternated): loop -24 %, the Linux session 14.65 -> 14.15 s
+  (-3.4 %), U-Boot within the noise. Mutation perf17: 152 mutants, 138
+  killed, 14 equivalent.
 
 ## Next tasks
 
-1. **Next: performance phase 3d** (lazy NZCV), worth at most about
-   4 % (performance.md, "Phase 3d"); `/effort xhigh` for its design.
-   Or a new probe of the Linux session first, since 3h did not move it.
+1. **Next:** a new probe of the Linux session (counters and gprof, as
+   "The probe after 3f"), to find what is left after 3g, 3h and 3d.1;
+   3d.2 (one-flag conditions by TEST m8) only if a count shows many
+   readers without live flags.
 2. The console hang: typing while the kernel prints a line (see
    tests/linux/user.txt); find which side (PL011 or the guest) loops.
 3. Display (HVS channels, pixelvalves, HDMI) and USB keyboard/mouse.
