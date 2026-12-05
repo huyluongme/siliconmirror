@@ -432,7 +432,8 @@ static void test_jit(void)
 	CHECK(setrlimit(RLIMIT_NOFILE, &saved) == 0);
 	CHECK(m == NULL);
 	CHECK(strcmp(error, "-jit on: the JIT needs a Linux x86-64 host that "
-	                    "allows executable memory: Too many open files") == 0);
+	                    "has LAHF and SAHF in 64-bit mode and allows "
+	                    "executable memory: Too many open files") == 0);
 	fclose(out);
 	remove(KERNEL);
 #endif

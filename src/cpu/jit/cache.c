@@ -77,6 +77,11 @@ JitCache *jit_cache_create(Bus *bus, size_t code_size, size_t max_blocks)
 		errno = EINVAL;
 		return NULL;
 	}
+	/* Block code keeps the guest's flags through AH (x64.h). */
+	if (!x64_host_has_lahf()) {
+		errno = ENOTSUP;
+		return NULL;
+	}
 	cache = calloc(1, sizeof(*cache));
 	if (cache == NULL)
 		return NULL;

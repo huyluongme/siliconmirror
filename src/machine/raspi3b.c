@@ -667,8 +667,9 @@ static Machine *raspi3b_create(const BoardOptions *options, char *error,
 		jit = jit_cache_create(m->bus, JIT_CACHE_CODE_SIZE, JIT_CACHE_BLOCKS);
 		if (jit == NULL) {
 			snprintf(error, error_size,
-			         "-jit on: the JIT needs a Linux x86-64 host that allows "
-			         "executable memory: %s",
+			         "-jit on: the JIT needs a Linux x86-64 host that has "
+			         "LAHF and SAHF in 64-bit mode and allows executable "
+			         "memory: %s",
 			         strerror(errno));
 			goto fail;
 		}

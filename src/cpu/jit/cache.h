@@ -118,8 +118,9 @@ typedef struct JitCache {
 /*
  * A cache of max_blocks blocks (at least 1) and code_size bytes of code,
  * empty, for code in the RAM of bus: it becomes the bus's watcher.
- * Returns NULL, with errno set, when the host has no JIT or memory runs
- * out. Destroy it before the bus.
+ * Returns NULL, with errno set, when the host has no JIT (ENOTSUP without
+ * LAHF and SAHF in 64-bit mode) or memory runs out. Destroy it before
+ * the bus.
  */
 JitCache *jit_cache_create(Bus *bus, size_t code_size, size_t max_blocks);
 void jit_cache_destroy(JitCache *cache);

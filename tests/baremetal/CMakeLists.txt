@@ -83,7 +83,7 @@ find_program(PRLIMIT prlimit)
 if(PRLIMIT AND SMIRROR_TEST_JIT)
 	add_expect_test(baremetal.hello-jit-no-memory
 		STATUS 1
-		STDERR "^smirror: raspi3b: -jit on: the JIT needs a Linux x86-64 host that allows executable memory: Too many open files\n$"
+		STDERR "^smirror: raspi3b: -jit on: the JIT needs a Linux x86-64 host that has LAHF and SAHF in 64-bit mode and allows executable memory: Too many open files\n$"
 		COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/one_free_fd.sh ${PRLIMIT}
 			${smirror} -M raspi3b -kernel hello.bin -serial file:/dev/null
 			-jit on)

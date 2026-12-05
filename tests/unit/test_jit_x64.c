@@ -455,6 +455,15 @@ static void test_bt(void)
 	/* bt r11d, 5 */
 }
 
+static void test_flags_ah(void)
+{
+	CASE(x64_lahf(&e), 0x9F);
+	CASE(x64_sahf(&e), 0x9E);
+	CASE(x64_cmc(&e), 0xF5);
+	CASE(x64_add_al(&e, 0x7f), 0x04, 0x7F);
+	CASE(x64_add_al(&e, 0x80), 0x04, 0x80);
+}
+
 static void test_call(void)
 {
 	CASE(x64_call_r(&e, X64_RAX), 0xFF, 0xD0);       /* call rax */
@@ -858,6 +867,45 @@ static uint64_t run_shift_cl(X64Shift op, X64Width w, uint64_t a, uint64_t n)
 	return call(finish(&e), a, n, 0, 0);
 }
 
+/*
+ * The flags through AH: OF from AL by ADD AL, 0x7F, the others by SAHF,
+ * back by LAHF and SETO AL, with CF complemented by CMC when rsi is 1.
+ * AH's bits 7, 6, 4, 2 and 0 are SF, ZF, AF, PF and CF; bit 1 reads 1.
+ */
+static void test_run_flags_ah(void)
+{
+	X64Emitter e = start();
+	X64Label plain, done;
+
+	x64_test_rr(&e, X64_64, X64_RSI, X64_RSI);
+	plain = x64_jcc(&e, X64_E);
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_add_al(&e, 0x7f);
+	x64_sahf(&e);
+	x64_cmc(&e);
+	done = x64_jmp(&e);
+	x64_bind(&e, plain);
+	x64_mov_rr(&e, X64_64, X64_RAX, X64_RDI);
+	x64_add_al(&e, 0x7f);
+	x64_sahf(&e);
+	x64_bind(&e, done);
+	x64_mov_ri(&e, X64_RAX, 0x12345678); /* MOV keeps the flags */
+	x64_lahf(&e);
+	x64_setcc(&e, X64_O, X64_RAX);
+	x64_ret(&e);
+	Fn f = finish(&e);
+
+	for (uint64_t ah = 0; ah < 256; ah++)
+		for (uint64_t of = 0; of < 2; of++) {
+			uint64_t want = (ah & 0xd5) | 2;
+
+			CHECK_EQ(call(f, ah << 8 | of, 0, 0, 0),
+			         0x12340000 | want << 8 | of);
+			CHECK_EQ(call(f, ah << 8 | of, 1, 0, 0),
+			         0x12340000 | (want ^ 1) << 8 | of);
+		}
+}
+
 static void test_run_arith(void)
 {
 	CHECK_EQ(run_shift_cl(X64_SHL, X64_64, 1, 65), 2); /* masked to 6 bits */
@@ -1163,6 +1211,7 @@ static void test_run(void)
 	RUN_TEST(test_run_alu);
 	RUN_TEST(test_run_mov);
 	RUN_TEST(test_run_bits);
+	RUN_TEST(test_run_flags_ah);
 	RUN_TEST(test_run_arith);
 	RUN_TEST(test_run_memory);
 	RUN_TEST(test_run_narrow);
@@ -1192,6 +1241,7 @@ int main(void)
 	RUN_TEST(test_store);
 	RUN_TEST(test_narrow);
 	RUN_TEST(test_lea);
+	RUN_TEST(test_flags_ah);
 	RUN_TEST(test_alu_rr);
 	RUN_TEST(test_alu_ri);
 	RUN_TEST(test_alu_mem);

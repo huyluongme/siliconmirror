@@ -3,6 +3,10 @@
 
 #include "cpu/jit/x64.h"
 
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
 /*
  * The encodings follow the Intel SDM volume 2: 2.1 and 2.2.1 for the
  * instruction format and the REX prefix, table 2-2 for ModR/M with a
@@ -414,6 +418,39 @@ void x64_setcc(X64Emitter *e, X64Cond cond, X64Reg reg)
 {
 	/* 0F 90+cc /0: SETcc r/m8 */
 	op2_rr8(e, (uint8_t)(0x90 | cond), reg);
+}
+
+void x64_lahf(X64Emitter *e)
+{
+	emit8(e, 0x9F); /* 9F: LAHF */
+}
+
+void x64_sahf(X64Emitter *e)
+{
+	emit8(e, 0x9E); /* 9E: SAHF */
+}
+
+void x64_cmc(X64Emitter *e)
+{
+	emit8(e, 0xF5); /* F5: CMC */
+}
+
+void x64_add_al(X64Emitter *e, uint8_t imm)
+{
+	/* 04 ib: ADD AL, imm8 */
+	emit8(e, 0x04);
+	emit8(e, imm);
+}
+
+bool x64_host_has_lahf(void)
+{
+#if defined(__x86_64__)
+	unsigned eax, ebx, ecx, edx;
+
+	return __get_cpuid(0x80000001, &eax, &ebx, &ecx, &edx) && (ecx & 1);
+#else
+	return false;
+#endif
 }
 
 void x64_bt_rr(X64Emitter *e, X64Width w, X64Reg reg, X64Reg bit)

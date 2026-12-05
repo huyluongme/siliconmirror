@@ -221,6 +221,22 @@ void x64_bswap(X64Emitter *e, X64Width w, X64Reg reg);
 void x64_setcc(X64Emitter *e, X64Cond cond, X64Reg reg);
 
 /*
+ * The status flags through AH (SDM vol. 2A LAHF, vol. 2B SAHF), which
+ * 64-bit mode has only when x64_host_has_lahf():
+ * LAHF: AH = SF:ZF:0:AF:0:PF:1:CF, the flags kept; SAHF: SF, ZF, AF, PF
+ * and CF = bits 7, 6, 4, 2 and 0 of AH, OF kept.
+ * CMC: CF = NOT CF, the other flags kept (vol. 2A CMC).
+ * ADD AL, imm: the 8-bit sum in AL, the status flags as ADD sets them.
+ */
+void x64_lahf(X64Emitter *e);
+void x64_sahf(X64Emitter *e);
+void x64_cmc(X64Emitter *e);
+void x64_add_al(X64Emitter *e, uint8_t imm);
+
+/* Whether the host has LAHF and SAHF in 64-bit mode: CPUID.80000001H:ECX[0]. */
+bool x64_host_has_lahf(void);
+
+/*
  * BT reg, bit: CF is bit number bit of reg, where the processor masks a
  * bit number to 5 bits (32) or 6 bits (64); BT reg, imm8 takes it from an
  * immediate. The other status flags are undefined afterwards.
