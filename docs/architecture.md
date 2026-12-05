@@ -280,8 +280,13 @@ The AArch64 side is `src/cpu/arm64/jit.c` and `jit_insn.c`, which
   its fetch (`arm64_step_insn()`). The guest's registers stay in
   `Arm64Cpu`: each instruction loads its operands and stores its
   results. The x86 flags of ADD, SUB and AND give N, Z, C and V (C
-  inverted after a subtraction); a condition is a 16-bit mask that the
-  interpreter's `nzcv_holds()` gives, indexed by NZCV. The code leaves
+  inverted after a subtraction, by CMC). Inside block code PSTATE.NZCV
+  stays in the x86 form (phase 3d): LAHF and SETO AL store it in
+  `Arm64Cpu.jit_nzcv`, and an instruction right after the one that set
+  the flags reads EFLAGS as they are, any other loads them back with
+  SAHF; each Arm condition is then an x86 condition. The dispatcher and
+  `block_step()` convert it to and from `nzcv`, which the rest of the
+  code uses; the JIT needs LAHF and SAHF in 64-bit mode. The code leaves
   the PC and the count of instructions behind and the block catches up
   before each call of the interpreter and at its end. A branch to an
   address of its own has code of its own only when TBI could not change

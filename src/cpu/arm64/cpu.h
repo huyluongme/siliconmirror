@@ -517,6 +517,11 @@ typedef struct Arm64Cpu {
 	uint64_t jit_limit;
 	struct JitExit *jit_exit;
 	/*
+	 * PSTATE.NZCV while block code runs, in the form of the x86 flags
+	 * (phase 3d, jit.h); nzcv holds it everywhere else.
+	 */
+	uint32_t jit_nzcv;
+	/*
 	 * The blocks that the dispatcher found last, each in the entry of its
 	 * virtual address (bits 13:2), or NULL; emptied when the cache's
 	 * count of flushes is no longer jit_flushes (phase 3e.3).

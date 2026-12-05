@@ -77,6 +77,16 @@
  * looked up by the target of an indirect branch is common in dynamic
  * translators too (general knowledge).
  *
+ * Flags (phase 3d). Block code keeps PSTATE.NZCV in the form of the x86
+ * flags, Arm64Cpu.jit_nzcv (jit.h), and the interpreter in nzcv: the
+ * dispatcher converts one to the other around the call of a block, and
+ * block_step() around the interpreter's step. No other function that
+ * block code calls reads or writes PSTATE.NZCV or takes an exception
+ * (arm64_branch_addr(), arm64_jit_count(), whose trap goes through the
+ * slow path): one that does must convert too. Keeping a guest's flags
+ * in the host's own form is common in dynamic translators (general
+ * knowledge).
+ *
  * Virtual time stays exact:
  *  - a block runs only when the turn has room for all its instructions,
  *    else the interpreter steps them one by one;
@@ -142,8 +152,11 @@ static int block_step(Arm64Cpu *c, uint32_t insn)
 {
 	uint32_t asserted = c->asserted;
 	uint64_t dropped = c->config.jit->dropped;
-	Arm64StepEnd end = arm64_step_insn(c, insn);
+	Arm64StepEnd end;
 
+	c->nzcv = arm64_jit_nzcv(c->jit_nzcv);
+	end = arm64_step_insn(c, insn);
+	c->jit_nzcv = arm64_jit_image(c->nzcv);
 	if (end == ARM64_STEP_STOP)
 		return 0;
 	c->cpu.executed++;
@@ -609,7 +622,9 @@ EXEC_MEM_CALLER uint64_t arm64_jit_run(Arm64Cpu *c, uint64_t max_insns)
 		}
 		if (b != NULL && b->count <= max_insns - base->executed) {
 			cache->calls++;
+			c->jit_nzcv = arm64_jit_image(c->nzcv);
 			b->code(c);
+			c->nzcv = arm64_jit_nzcv(c->jit_nzcv);
 			continue;
 		}
 		if (!arm64_step(c))

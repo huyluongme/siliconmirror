@@ -32,11 +32,16 @@
  * borrow, and CF is the borrow (Intel SDM vol. 1, 3.4.3.1; vol. 2, SUB).
  * AND clears CF and OF, as ANDS and BICS clear C and V (SDM vol. 2, AND).
  * SBC and SBCS add NOT(y) with ADC, so their carry needs no inversion.
+ * The code keeps PSTATE.NZCV in the image of jit.h (phase 3d): LAHF and
+ * SETO AL after the flag-setting instruction, CMC first after a
+ * subtraction, then a 16-bit store; EFLAGS then hold the flags with CF =
+ * C, and an instruction right after that reads them uses EFLAGS as they
+ * are (Arm64Jit.flags_live).
  *
- * Conditions. Whether a condition holds depends only on the four bits of
- * NZCV, so the translation asks the interpreter's nzcv_holds() about all
- * 16 values, and the code takes the bit of that mask that PSTATE.NZCV
- * selects.
+ * Conditions. With CF = C, an Arm condition is an x86 condition, but HI
+ * and LS, which become one once CF is complemented (cond_flags()). When
+ * the last instruction did not leave the flags, SAHF loads them from the
+ * image, and ADD AL, 0x7F gives OF.
  *
  * Branches. AArch64_BranchAddr() removes a tag from the target as
  * TCR_ELx.TBI says, which may change while a block is kept. A branch to
@@ -141,40 +146,65 @@ static void alu_imm(Arm64Jit *j, X64Alu op, X64Width w, X64Reg reg,
 }
 
 /*
- * PSTATE.NZCV = the flags of the last ADD, SUB or AND: N, Z, C and V are
- * SF, ZF, CF and OF, but C is NOT CF after a subtraction (sub). SETcc
- * makes the low byte of a register 0 or 1; a 32-bit shift left by 31 to
- * 28 takes its bit 0 to the flag's bit and pushes out the rest. Uses
- * RAX, RCX, RDX and RDI.
+ * PSTATE.NZCV = the flags of the last ADD, SUB or AND, in the image
+ * (jit.h): N, Z, C and V are SF, ZF, CF and OF, but C is NOT CF after a
+ * subtraction (sub), so CMC first. EFLAGS then hold PSTATE.NZCV with CF =
+ * C (flags_live). Uses RAX.
  */
 static void set_nzcv(Arm64Jit *j, bool sub)
 {
-	static const X64Reg bits[4] = {X64_RAX, X64_RCX, X64_RDX, X64_RDI};
 	X64Emitter *e = j->e;
 
-	x64_setcc(e, X64_S, X64_RAX);
-	x64_setcc(e, X64_E, X64_RCX);
-	x64_setcc(e, sub ? X64_AE : X64_B, X64_RDX);
-	x64_setcc(e, X64_O, X64_RDI);
-	for (unsigned i = 0; i < 4; i++)
-		x64_shift_ri(e, X64_SHL, X64_32, bits[i], (uint8_t)(31 - i));
-	for (unsigned i = 1; i < 4; i++)
-		x64_alu_rr(e, X64_OR, X64_32, X64_RAX, bits[i]);
-	x64_store(e, X64_32, X64_RBX, OFF(nzcv), X64_RAX);
+	if (sub)
+		x64_cmc(e);
+	x64_lahf(e);
+	x64_setcc(e, X64_O, X64_RAX);
+	x64_store_narrow(e, 16, X64_RBX, OFF(jit_nzcv), X64_RAX);
+	j->flags_live = true;
 }
 
-/* CF = whether cond holds for PSTATE.NZCV. Uses RDX and RSI. */
-static void test_cond(Arm64Jit *j, unsigned cond)
+/*
+ * EFLAGS = PSTATE.NZCV from the image, CF = C: OF from V, as 0x7F + V
+ * overflows only for V = 1, then the others from AH. Uses RAX.
+ */
+static void load_flags(Arm64Jit *j)
 {
-	uint32_t mask = 0;
+	x64_load_zx(j->e, 16, X64_RAX, X64_RBX, OFF(jit_nzcv));
+	x64_add_al(j->e, 0x7f);
+	x64_sahf(j->e);
+}
 
-	for (uint32_t nzcv = 0; nzcv < 16; nzcv++)
-		if (nzcv_holds(nzcv << 28, cond))
-			mask |= UINT32_C(1) << nzcv;
-	x64_load(j->e, X64_32, X64_RDX, X64_RBX, OFF(nzcv));
-	x64_shift_ri(j->e, X64_SHR, X64_32, X64_RDX, 28);
-	x64_mov_ri(j->e, X64_RSI, mask);
-	x64_bt_rr(j->e, X64_32, X64_RSI, X64_RDX);
+/*
+ * The x86 condition that holds when cond holds for PSTATE.NZCV
+ * (ConditionHolds(), J1.4.3.363; the x86 conditions of SDM vol. 1 table
+ * B-1), after the code emitted here, which loads EFLAGS from the image
+ * unless the last instruction left them (flags_in). With CF = C, each
+ * condition is one x86 condition but HI (C = 1 and Z = 0) and LS, which
+ * are A and BE once CF is complemented. AL and NV always hold: CMP of a
+ * register with itself sets ZF. Uses RAX.
+ */
+static X64Cond cond_flags(Arm64Jit *j, unsigned cond)
+{
+	static const X64Cond conds[14] = {
+		X64_E,  X64_NE, X64_B,  X64_AE, X64_S, X64_NS, X64_O,
+		X64_NO, X64_A,  X64_BE, X64_GE, X64_L, X64_G,  X64_LE,
+	};
+
+	if (cond >= 14) {
+		x64_alu_rr(j->e, X64_CMP, X64_32, X64_RAX, X64_RAX);
+		return X64_E;
+	}
+	if (!j->flags_in)
+		load_flags(j);
+	if (cond == 8 || cond == 9) /* HI, LS */
+		x64_cmc(j->e);
+	return conds[cond];
+}
+
+/* The x86 condition that holds when c does not (SDM vol. 1 table B-1). */
+static X64Cond negate(X64Cond c)
+{
+	return (X64Cond)(c ^ 1);
 }
 
 /* host = ShiftReg(m, type, amount) at w bits, amount below w. */
@@ -462,8 +492,11 @@ static bool add_sub_carry(Arm64Jit *j, uint32_t insn)
 	if (bit32(insn, 30)) /* SBC, SBCS */
 		x64_not(j->e, w, X64_RCX);
 	load_x(j, w, X64_RAX, field32(insn, 9, 5));
-	x64_load(j->e, X64_32, X64_RDX, X64_RBX, OFF(nzcv));
-	x64_bt_ri(j->e, X64_32, X64_RDX, 29); /* C */
+	/* CF = C: as the last instruction left it, else from the image. */
+	if (!j->flags_in) {
+		x64_load_zx(j->e, 16, X64_RDX, X64_RBX, OFF(jit_nzcv));
+		x64_bt_ri(j->e, X64_32, X64_RDX, 8);
+	}
 	x64_alu_rr(j->e, X64_ADC, w, X64_RAX, X64_RCX);
 	store_x(j, field32(insn, 4, 0), X64_RAX);
 	if (bit32(insn, 29))
@@ -486,8 +519,7 @@ static bool conditional_compare(Arm64Jit *j, uint32_t insn)
 	/* S must be 1, o2 and o3 must be 0. */
 	if (!bit32(insn, 29) || bit32(insn, 10) || bit32(insn, 4))
 		return false; /* UNDEFINED */
-	test_cond(j, field32(insn, 15, 12));
-	skip = x64_jcc(j->e, X64_AE);
+	skip = x64_jcc(j->e, negate(cond_flags(j, field32(insn, 15, 12))));
 	load_x(j, w, X64_RAX, field32(insn, 9, 5));
 	if (bit32(insn, 11)) {
 		x64_alu_ri(j->e, op, w, X64_RAX, (int32_t)field);
@@ -498,28 +530,33 @@ static bool conditional_compare(Arm64Jit *j, uint32_t insn)
 	set_nzcv(j, sub);
 	end = x64_jmp(j->e);
 	x64_bind(j->e, skip);
-	x64_store_imm(j->e, X64_32, X64_RBX, OFF(nzcv),
-	              imm32(field32(insn, 3, 0) << 28));
+	x64_store_imm(j->e, X64_32, X64_RBX, OFF(jit_nzcv),
+	              imm32(arm64_jit_image(field32(insn, 3, 0) << 28)));
 	x64_bind(j->e, end);
+	j->flags_live = false; /* the two paths leave different EFLAGS */
 	return true;
 }
 
-/* CSEL, CSINC, CSINV and CSNEG: Rm's value made first, then CMOV. */
+/*
+ * CSEL, CSINC, CSINV and CSNEG: Rm's value made first, then CMOV. NOT,
+ * LEA and MOV keep the flags that the last instruction may have left.
+ */
 static bool conditional_select(Arm64Jit *j, uint32_t insn)
 {
 	X64Width w = width(insn);
 	unsigned op2 = field32(insn, 11, 10);
+	X64Cond cond;
 
 	if (bit32(insn, 29) || op2 >= 2) /* S = 1 or op2 = 1x: UNALLOCATED */
 		return false;
 	load_x(j, w, X64_RCX, field32(insn, 20, 16));
 	if (bit32(insn, 30)) /* CSINV, CSNEG */
 		x64_not(j->e, w, X64_RCX);
-	if (op2 & 1) /* CSINC, CSNEG */
-		x64_alu_ri(j->e, X64_ADD, w, X64_RCX, 1);
+	if (op2 & 1) /* CSINC, CSNEG: the low w bits of the sum serve */
+		x64_lea(j->e, X64_RCX, X64_RCX, 1);
+	cond = cond_flags(j, field32(insn, 15, 12));
 	load_x(j, w, X64_RAX, field32(insn, 9, 5));
-	test_cond(j, field32(insn, 15, 12));
-	x64_cmov(j->e, X64_AE, w, X64_RAX, X64_RCX);
+	x64_cmov(j->e, negate(cond), w, X64_RAX, X64_RCX);
 	store_x(j, field32(insn, 4, 0), X64_RAX);
 	return true;
 }
@@ -820,8 +857,7 @@ static bool conditional_branch(Arm64Jit *j, uint32_t insn)
 		return false;
 	if (!pc_target(j, insn, 19, &target))
 		return false;
-	test_cond(j, field32(insn, 3, 0));
-	branch_unless(j, X64_AE, target);
+	branch_unless(j, negate(cond_flags(j, field32(insn, 3, 0))), target);
 	return true;
 }
 
@@ -1330,6 +1366,8 @@ static bool load_store(Arm64Jit *j, uint32_t insn)
 
 bool arm64_jit_insn(Arm64Jit *j, uint32_t insn)
 {
+	j->flags_in = j->flags_live;
+	j->flags_live = false;
 	switch (arm64_group(insn)) {
 	case ARM64_GROUP_DP_IMM:
 		return dp_imm(j, insn);

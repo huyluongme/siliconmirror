@@ -25,6 +25,7 @@
 #include "core/machine.h"
 #include "cpu/arm64/cpu.h"
 #include "cpu/arm64/internal.h"
+#include "cpu/arm64/jit.h"
 #include "cpu/jit/cache.h"
 #include "test.h"
 #include "util/byteorder.h"
@@ -1594,6 +1595,154 @@ static void test_conditions(void)
 }
 
 /*
+ * The image of PSTATE.NZCV that block code keeps (phase 3d): each value
+ * both ways; the bits of AH that LAHF fills besides N, Z and C are
+ * ignored.
+ */
+static void test_image(void)
+{
+	for (uint32_t v = 0; v < 16; v++) {
+		uint32_t nzcv = v << 28;
+		uint32_t image = arm64_jit_image(nzcv);
+
+		CHECK_EQ(image, (v & 8 ? 0x8000u : 0) | (v & 4 ? 0x4000u : 0) |
+		                    (v & 2 ? 0x0100u : 0) | (v & 1));
+		CHECK_EQ(arm64_jit_nzcv(image), nzcv);
+		CHECK_EQ(arm64_jit_nzcv(image | 0x3e00), nzcv);
+	}
+}
+
+/*
+ * Each flag-setting instruction, then each instruction that reads the
+ * flags, for each condition (phase 3d): right after it, so that the
+ * reader uses the x86 flags as they are; after an instruction with code
+ * of its own, so that it loads them from the image; after one that the
+ * interpreter executes (CRC32X); and in the next block, after B to it.
+ * The block at CODE must have code of its own for all the others.
+ */
+static void test_flag_pairs(void)
+{
+	static const uint32_t setters[] = {
+		0xab020020, /* adds x0, x1, x2 */
+		0x2b020020, /* adds w0, w1, w2 */
+		0xeb020020, /* subs x0, x1, x2 */
+		0x6b020020, /* subs w0, w1, w2 */
+		0xf100043f, /* cmp x1, #1 */
+		0xea020020, /* ands x0, x1, x2 */
+		0x6a020020, /* ands w0, w1, w2 */
+		0xba020020, /* adcs x0, x1, x2 */
+		0x7a020020, /* sbcs w0, w1, w2 */
+		0xfa421025, /* ccmp x1, x2, #0x5, ne */
+		0x3a42202a, /* ccmn w1, w2, #0xa, cs */
+	};
+	/* The readers, with the condition in bits 15:12 when cond is set. */
+	static const struct {
+		uint32_t insn;
+		bool cond;
+	} readers[] = {
+		{0x54000800, false}, /* b.<cond> .+0x100: the condition in 3:0 */
+		{0x9a850483, true},  /* csinc x3, x4, x5, <cond> */
+		{0x5a850483, true},  /* csneg w3, w4, w5, <cond> */
+		{0xfa450086, true},  /* ccmp x4, x5, #0x6, <cond> */
+		{0x9a0800e6, false}, /* adc x6, x7, x8 */
+		{0x7a0800e6, false}, /* sbcs w6, w7, w8 */
+	};
+	static const uint32_t gaps[] = {
+		0,          /* none */
+		0xaa0a03e9, /* mov x9, x10 */
+		0x9acb4d49, /* crc32x w9, w10, x11 */
+		0x14000001, /* b .+4 */
+	};
+	Pair p;
+
+	diff_init(&p);
+	for (unsigned s_ = 0; s_ < ARRAY_SIZE(setters); s_++)
+		for (unsigned r = 0; r < ARRAY_SIZE(readers); r++)
+			for (unsigned cond = 0; cond < 16; cond++) {
+				uint32_t reader = readers[r].insn;
+
+				if (r == 0)
+					reader |= cond;
+				else if (readers[r].cond)
+					reader |= cond << 12;
+				else if (cond != 0)
+					continue;
+				for (unsigned g = 0; g < ARRAY_SIZE(gaps); g++) {
+					uint32_t code[4];
+					unsigned n = 0, native;
+					const JitBlock *b;
+
+					code[n++] = setters[s_];
+					if (g != 0)
+						code[n++] = gaps[g];
+					code[n++] = reader;
+					if (r != 0)
+						code[n++] = B_SELF;
+					BOTH(&p, s, put(s, CODE, code, n));
+					warm(&p, 3);
+					for (unsigned k = 0; k < 16; k++) {
+						uint64_t x1 = value(), x2 = value();
+
+						random_state(&p, 3, true);
+						BOTH(&p, s, s->c[0]->x[1] = x1);
+						BOTH(&p, s, s->c[0]->x[2] = x2);
+						run_both(&p, n, reader, __LINE__);
+					}
+					/* The block at CODE ends at B.cond, B .+4 or B_SELF. */
+					native = g == 3 ? 2 : n - (g == 2);
+					b = block(&p, CODE);
+					if (b == NULL || b->native != native) {
+						fprintf(stderr,
+						        "0x%08" PRIx32 " then 0x%08" PRIx32
+						        ", gap %u: %d with code of their own\n",
+						        setters[s_], reader, g,
+						        b != NULL ? (int)b->native : -1);
+						test_failures++;
+					}
+				}
+			}
+	pair_free(&p);
+}
+
+/*
+ * Flags that the interpreter sets inside a block (FCMP, whose FMOVs and
+ * itself are the interpreter's), then B.cond: block_step() gives them
+ * back to the block's code in the image.
+ */
+static void test_interp_flags(void)
+{
+	Pair p;
+
+	diff_init(&p);
+	for (uint32_t cond = 0; cond < 16; cond++) {
+		const uint32_t code[] = {
+			0x9e670021,        /* fmov d1, x1 */
+			0x9e670042,        /* fmov d2, x2 */
+			0x1e622020,        /* fcmp d1, d2 */
+			0x54000800 | cond, /* b.<cond> .+0x100 */
+		};
+		const JitBlock *b;
+
+		BOTH(&p, s, put(s, CODE, code, ARRAY_SIZE(code)));
+		warm(&p, 3);
+		for (unsigned k = 0; k < 16; k++) {
+			uint64_t x1 = value(), x2 = k & 1 ? x1 : value();
+
+			random_state(&p, 3, true);
+			BOTH(&p, s, s->c[0]->x[1] = x1);
+			BOTH(&p, s, s->c[0]->x[2] = x2);
+			run_both(&p, ARRAY_SIZE(code), code[3], __LINE__);
+			/* FCMP set the flags: no exception, no branch to VECTORS. */
+			CHECK(p.jit.c[0]->pc == CODE + 16 ||
+			      p.jit.c[0]->pc == CODE + 12 + 0x100);
+		}
+		b = block(&p, CODE);
+		CHECK(b != NULL && b->native == 1);
+	}
+	pair_free(&p);
+}
+
+/*
  * Blocks of random instructions with code of their own, mixed with
  * instructions for the interpreter: a load from the code, a load of the
  * virtual time from the probe (which counts the instructions before
@@ -3051,6 +3200,9 @@ int main(void)
 	RUN_TEST(test_bit_flips);
 	RUN_TEST(test_flags);
 	RUN_TEST(test_conditions);
+	RUN_TEST(test_image);
+	RUN_TEST(test_flag_pairs);
+	RUN_TEST(test_interp_flags);
 	RUN_TEST(test_blocks);
 	RUN_TEST(test_system_mid);
 	RUN_TEST(test_mrs);

@@ -80,6 +80,13 @@ typedef struct Arm64Jit {
 	bool pc_set;      /* a branch to a register stored the PC */
 	unsigned pending; /* instructions before this one not counted yet */
 	/*
+	 * Whether EFLAGS hold PSTATE.NZCV (CF = C) when this instruction's
+	 * code starts, and after it: the code of a flag-setting instruction
+	 * leaves them so, any other code may not (phase 3d).
+	 */
+	bool flags_in;
+	bool flags_live;
+	/*
 	 * A branch to an address of its own: after its code, the PC goes to
 	 * exit_va[0]; for a conditional branch (num_exits 2), to exit_va[1],
 	 * the next instruction, when the x86 condition exit_skip holds. 0
@@ -102,6 +109,35 @@ typedef struct Arm64Jit {
  * instruction that jit_insn.c does not translate, or an encoding that is
  * UNDEFINED.
  */
+/*
+ * PSTATE.NZCV inside block code (performance phase 3d): Arm64Cpu.jit_nzcv
+ * holds it as AX holds the x86 flags after LAHF and SETO AL (x64.h): N in
+ * bit 15 (SF), Z in bit 14 (ZF), C in bit 8 (CF), V in bit 0 (OF, 0 or 1);
+ * AH's other bits are LAHF's AF, PF and 1, which nothing reads. CF is
+ * always Arm's C: the code complements it after a subtraction, where x86
+ * gives the borrow. The dispatcher converts nzcv to this image before it
+ * calls a block and back after; block_step() back before the interpreter
+ * and to the image after.
+ */
+#define ARM64_JIT_NZCV_N 0x8000u
+#define ARM64_JIT_NZCV_Z 0x4000u
+#define ARM64_JIT_NZCV_C 0x0100u
+#define ARM64_JIT_NZCV_V 0x0001u
+
+/* The image of nzcv, PSTATE.NZCV in bits 31:28. */
+static inline uint32_t arm64_jit_image(uint32_t nzcv)
+{
+	return (nzcv >> 16 & (ARM64_JIT_NZCV_N | ARM64_JIT_NZCV_Z)) |
+	       (nzcv >> 21 & ARM64_JIT_NZCV_C) | (nzcv >> 28 & ARM64_JIT_NZCV_V);
+}
+
+/* PSTATE.NZCV in bits 31:28 from an image. */
+static inline uint32_t arm64_jit_nzcv(uint32_t image)
+{
+	return (image & (ARM64_JIT_NZCV_N | ARM64_JIT_NZCV_Z)) << 16 |
+	       (image & ARM64_JIT_NZCV_C) << 21 | (image & ARM64_JIT_NZCV_V) << 28;
+}
+
 bool arm64_jit_insn(Arm64Jit *j, uint32_t insn);
 
 /*
